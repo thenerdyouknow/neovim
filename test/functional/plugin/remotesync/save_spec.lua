@@ -686,7 +686,7 @@ describe('remotesync :write', function()
     end)
     feed('A two<Esc>')
     expect_refused('write', 'no answer, the file may or may not have been saved: .*', path)
-    expect_refused('write', 'the connection to the remote is lost', path)
+    expect_refused('write', 'connection failed.*', path)
     eq('one\n', read(path))
   end)
 
@@ -727,7 +727,7 @@ describe('remotesync :write', function()
       eq({}, socket_chans())
     end)
     for _, cmd in ipairs({ 'write', 'write!' }) do
-      expect_refused(cmd, 'the connection to the remote is lost', path)
+      expect_refused(cmd, 'connection failed.*', path)
     end
     feed('A two<Esc>')
     eq({ 'one two' }, n.buf_lines(0))
@@ -736,7 +736,7 @@ describe('remotesync :write', function()
 
   it(':wq to a remote name does not quit if the buffer is not connected', function()
     local path = open_one()
-    command('edit!')
+    command('noautocmd edit!')
     command('set nomodified')
     expect_refused('wq', 'this buffer is not connected to the remote file', path)
     local other = api.nvim_buf_get_name(0) .. '2'
@@ -745,7 +745,7 @@ describe('remotesync :write', function()
     eq('one\n', read(path))
   end)
 
-  for _, cmd in ipairs({ 'edit!', 'bunload! | buffer #' }) do
+  for _, cmd in ipairs({ 'noautocmd edit!', 'noautocmd bunload! | noautocmd buffer #' }) do
     it(('never saves the empty buffer after :%s'):format(cmd), function()
       command('edit Xfirst')
       local path = open_one()

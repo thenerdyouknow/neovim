@@ -22,6 +22,31 @@ function M.start()
   return remote, addr
 end
 
+--- Ends the remote, and starts a new one which listens on the same address.
+---
+--- @return test.Session remote
+function M.restart()
+  remote:close()
+  local args = { '--cmd', 'set fileformats=unix,dos', '--listen', addr }
+  remote = n.new_session(true, { args = args })
+  t.eq(true, (remote:request('nvim_eval', '1')))
+  return remote
+end
+
+--- Cuts the connections to the remote, and waits until the local Nvim noticed.
+function M.cut()
+  M.on_remote(function()
+    for _, chan in ipairs(vim.api.nvim_list_chans()) do
+      if chan.stream == 'socket' then
+        vim.fn.chanclose(chan.id)
+      end
+    end
+  end)
+  t.retry(nil, nil, function()
+    t.eq({}, M.socket_chans())
+  end)
+end
+
 --- Runs code in the remote, as `n.exec_lua()` does in the local Nvim.
 function M.on_remote(fn, ...)
   return exec_lua_in(remote, 2, fn, ...)
