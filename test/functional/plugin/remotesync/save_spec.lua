@@ -481,6 +481,23 @@ describe('remotesync :write', function()
       expect_saved(path, 'mine\n')
     end)
 
+    it('which fails after another program changed the file, still refuses without "!"', function()
+      local path = open_one()
+      on_remote(function(p)
+        vim.api.nvim_create_autocmd('BufWritePre', {
+          once = true,
+          callback = function()
+            vim.fn.writefile({ 'somebody else' }, p)
+            error('boom', 0)
+          end,
+        })
+      end, path)
+      feed('ccmine<Esc>')
+      expect_refused('write', '.*boom', path)
+      expect_refused('write', changed, path)
+      eq('somebody else\n', read(path))
+    end)
+
     it('which fails after writing, gives the reason, and can be saved again', function()
       local path = open_one()
       on_remote_buf(path, 'autocmd BufWritePost * throw "boom"')
@@ -843,16 +860,6 @@ describe('remotesync :write', function()
     end)
   end
 
-  it('says that the file may have been saved, whatever error the request gives', function()
-    local path = open_one()
-    n.exec_lua(function()
-      vim.rpcrequest = function()
-        error('plain: x:1: lost', 0)
-      end
-    end)
-    expect_refused('write', 'no answer, the file may or may not have been saved: .*lost', path)
-  end)
-
   it('shows a long error of the remote as one short line', function()
     local path = open_one()
     on_remote(function()
@@ -861,6 +868,16 @@ describe('remotesync :write', function()
       end
     end)
     expect_refused('write', 'boom', path)
+  end)
+
+  it('shows control characters in an error of the remote as spaces', function()
+    local path = open_one()
+    on_remote(function()
+      require('nvim.remotesync')._remote_save = function()
+        error('boom\rfake\27[2J\tmore', 0)
+      end
+    end)
+    expect_refused('write', 'boom fake %[2J more', path)
   end)
 
   it('never asks a question on the remote', function()

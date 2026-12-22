@@ -32,8 +32,9 @@ local save_code = [[
 --- @param err string
 --- @return string reason One line.
 local function short_reason(err)
-  -- Cut first: cmd_errmsg() is slow on long texts.
-  return util.cmd_errmsg(err:sub(1, 1000))
+  -- Cut first: cmd_errmsg() is slow on long texts. A control character such as CR could make the
+  -- reason look like another message.
+  return (util.cmd_errmsg(err:sub(1, 1000)):gsub('[%z\1-\31\127]', ' '))
 end
 
 --- Gets a file from the remote. The answer is not trusted, so it is checked here.
@@ -414,7 +415,8 @@ local function is_open(buf, name)
   return api.nvim_buf_is_loaded(buf) and api.nvim_buf_get_name(buf) == name
 end
 
---- Loads a file into a buffer, unless a loaded one has the same text or unsaved changes.
+--- Loads a file into a buffer. A loaded buffer is kept if it has unsaved changes, or if it has the
+--- text of the file and the file did not change since it was last seen.
 ---
 --- @param name string
 --- @return integer buf
@@ -475,7 +477,7 @@ end
 ---
 --- @param target nvim.remotesync.Target
 --- @return boolean
-local function is_unchanged(target)
+local function is_buf_unchanged(target)
   return is_open(target.buf, target.name)
     and api.nvim_buf_get_changedtick(target.buf) == target.tick
 end
@@ -490,7 +492,7 @@ end
 function M._remote_edit(id, first, last, lines)
   local target = assert(targets[id])
   if
-    is_unchanged(target) and pcall(api.nvim_buf_set_lines, target.buf, first, last, true, lines)
+    is_buf_unchanged(target) and pcall(api.nvim_buf_set_lines, target.buf, first, last, true, lines)
   then
     -- Not the new 'changedtick', which also counts what an autocommand changed meanwhile.
     target.tick = assert(target.tick) + 1
@@ -500,8 +502,8 @@ function M._remote_edit(id, first, last, lines)
 end
 
 --- Saves `lines` to the file. They are the whole text, so it does not matter which edits arrived.
---- Raises an error if that fails, or if something else changed the text or the file and `force` is
---- false.
+--- Raises an error if that fails, or, unless `force`, if the file is read-only or something else
+--- changed the text or the file.
 ---
 --- @param id integer
 --- @param lines string[]
@@ -509,7 +511,7 @@ end
 --- @return nvim.remotesync.Saved
 function M._remote_save(id, lines, force)
   local target = assert(targets[id])
-  local is_untouched = is_unchanged(target) and hashes[target.buf] == hash_file(target.name)
+  local is_untouched = is_buf_unchanged(target) and hashes[target.buf] == hash_file(target.name)
   if not is_untouched then
     if not force then
       error('something else changed it on the remote (use :w! to overwrite)', 0)
@@ -539,7 +541,12 @@ function M._remote_save(id, lines, force)
   -- by something else.
   if ok or is_untouched then
     target.tick = api.nvim_buf_get_changedtick(buf)
-    hashes[buf] = hash_file(target.name)
+    local hash = hash_file(target.name)
+    -- A failed save can leave the change of another program in the file. That one must not count as
+    -- seen.
+    if ok or has_text(buf, hash) then
+      hashes[buf] = hash
+    end
   end
   if not ok then
     error(err, 0)
