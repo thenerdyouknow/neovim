@@ -27,6 +27,8 @@ local save_code = [[
 --- @field text string Lines joined by "\n".
 --- @field modified boolean
 
+--- Shortens an error to the reason which the user is shown.
+---
 --- @param err string
 --- @return string reason One line.
 local function short_reason(err)
@@ -224,7 +226,8 @@ end
 local function show_written(buf, path, size)
   -- An empty file has no lines, but a buffer always has one.
   local count = size == 0 and 0 or api.nvim_buf_line_count(buf)
-  local msg = ('"%s" %sL, %sB written'):format(path, count, size)
+  local written = vim.go.shortmess:find('W') and '' or ' written'
+  local msg = ('"%s" %sL, %sB%s'):format(path, count, size, written)
   local excess = vim.fn.strwidth(msg) - vim.v.echospace
   if excess > 0 then
     msg = '<' .. vim.fn.strcharpart(msg, excess + 1)
@@ -278,25 +281,38 @@ local function show(addr, chan, file)
   if vim.fn.bufloaded(name) == 1 then
     error('it is already open', 0)
   end
+  local existed = vim.fn.bufexists(name) == 1
 
   local buf --- @type integer?
+  --- @param empty integer The buffer of `name`, which |:edit| made.
+  local function read(empty)
+    fill(empty, name, chan, file)
+    buf = empty
+    if vim.fn.exists('#filetypedetect#BufRead') == 1 then
+      api.nvim_exec_autocmds('BufRead', { group = 'filetypedetect', buf = buf })
+    end
+  end
   local autocmd = api.nvim_create_autocmd('BufReadCmd', {
     pattern = 'remotesync://*',
     callback = function(ev)
-      if ev.match ~= name then -- An autocommand can open yet another file.
-        return
-      end
-      fill(ev.buf, name, chan, file)
-      buf = ev.buf
-      if vim.fn.exists('#filetypedetect#BufRead') == 1 then
-        api.nvim_exec_autocmds('BufRead', { group = 'filetypedetect', buf = buf })
+      if ev.match == name then -- An autocommand can open yet another file.
+        read(ev.buf)
       end
     end,
   })
-  local ok, err = pcall(vim.cmd.edit, { name, magic = { file = false } })
+  -- "silent": a long message about the file must not wait for a key.
+  local ok, err = pcall(vim.cmd.edit, { name, magic = { file = false }, mods = { silent = true } })
   api.nvim_del_autocmd(autocmd)
+  -- :edit runs no autocommand if called from one without "nested", or with 'eventignore'.
+  if not buf and api.nvim_buf_get_name(0) == name then
+    read(api.nvim_get_current_buf())
+  end
   if not buf then
-    error(ok and 'autocommands are disabled' or err, 0)
+    -- :edit can fail after it made the buffer. Going to that later would show an empty one.
+    if not existed and vim.fn.bufexists(name) == 1 then
+      api.nvim_buf_delete(vim.fn.bufadd(name), { force = true })
+    end
+    error(ok and ':edit did not read the file' or err, 0)
   elseif not ok then
     -- An autocommand of the user failed. As with `:edit`, the file is open anyway.
     util.echo_err(short_reason(err))
@@ -416,7 +432,10 @@ local function load(name)
 
   local buf_name = api.nvim_buf_get_name(buf) -- Not always `name`: there may be links to the file.
   local is_loaded = api.nvim_buf_is_loaded(buf)
-  if not is_loaded or not has_text(buf, hash) then
+  -- A file which changed since it was last seen is loaded again, even if the text fits: a local
+  -- Nvim which has it open must notice. A deleted empty file is such a case.
+  local is_changed = hashes[buf] and hashes[buf] ~= hash
+  if not is_loaded or is_changed or not has_text(buf, hash) then
     -- Nobody may be there to answer a question about a swap file ("A"), or to confirm a long
     -- message.
     local context = { go = { shortmess = vim.go.shortmess .. 'A' }, silent = true }
@@ -490,8 +509,8 @@ end
 --- @return nvim.remotesync.Saved
 function M._remote_save(id, lines, force)
   local target = assert(targets[id])
-  local is_same = is_unchanged(target) and hashes[target.buf] == hash_file(target.name)
-  if not is_same then
+  local is_untouched = is_unchanged(target) and hashes[target.buf] == hash_file(target.name)
+  if not is_untouched then
     if not force then
       error('something else changed it on the remote (use :w! to overwrite)', 0)
     end
@@ -512,16 +531,18 @@ function M._remote_save(id, lines, force)
   local ok, err = pcall(vim._with, { buf = buf, silent = true }, function()
     vim.cmd.write({ bang = true })
   end)
+  -- Autocommands can have closed or renamed the buffer, or wiped it out.
+  if not is_open(buf, target.name) then
+    error(ok and 'the remote buffer was closed or has another name' or err, 0)
+  end
   -- Also after a failure, unless "!" was needed: what this save changed does not count as a change
   -- by something else.
-  if ok or is_same then
+  if ok or is_untouched then
     target.tick = api.nvim_buf_get_changedtick(buf)
     hashes[buf] = hash_file(target.name)
   end
   if not ok then
     error(err, 0)
-  elseif not is_unchanged(target) then
-    error('the remote buffer was closed or has another name', 0)
   elseif vim.bo[buf].modified then
     error('the remote buffer still has unsaved changes (is a character not in its encoding?)', 0)
   end

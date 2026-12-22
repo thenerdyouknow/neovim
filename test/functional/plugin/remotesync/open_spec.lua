@@ -2,6 +2,7 @@
 
 local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
+local Screen = require('test.functional.ui.screen')
 local remotesync = require('test.functional.plugin.remotesync.testutil')
 
 local describe, it, before_each, after_each = t.describe, t.it, t.before_each, t.after_each
@@ -250,20 +251,20 @@ describe('remotesync open()', function()
     eq('text!\n', (t.read_file(path)))
   end)
 
-  for name, text in pairs({
-    ['a file'] = 'one\ntwo\n',
-    ['an empty file'] = '',
-    ['a missing file'] = false,
+  for name, case in pairs({
+    ['a file'] = { 'one\ntwo\n', { 'one', 'two' } },
+    ['an empty file'] = { '', { '' } },
+    ['a missing file'] = { false, { '' } },
   }) do
     it(('opens %s if a FileType autocommand fails on the remote'):format(name), function()
       remote:request('nvim_command', 'filetype on | autocmd FileType lua throw "boom"')
       local path = t.tmpname(false) .. '.lua'
       os.remove(path) -- With "--repeat" the names repeat.
-      if text then
-        t.write_file(path, text, true)
+      if case[1] then
+        t.write_file(path, case[1], true)
       end
       open(path)
-      eq(text or '', table.concat(n.buf_lines(0), '\n') .. (text and text ~= '' and '\n' or ''))
+      eq(case[2], n.buf_lines(0))
       feed('ccmine<Esc>')
       command('write')
       eq('mine', (t.read_file(path)):match('^%w+'))
@@ -391,27 +392,109 @@ describe('remotesync open()', function()
     other:close()
   end)
 
-  it(
-    'fails as :edit does if the current buffer has unsaved changes and cannot be hidden',
-    function()
-      command('set nohidden | call setline(1, "mine")')
-      local path = new_file('text\n')
-      matches('E37: No write since last change', t.pcall_err(open, path))
-      eq({ 'mine' }, n.buf_lines(0))
-      retry(nil, nil, function()
-        eq({}, socket_chans())
-      end)
-      command('set hidden')
-      open(path)
-      eq({ 'text' }, n.buf_lines(0))
-    end
-  )
-
   it('fills only its own buffer if an autocommand opens another remote name', function()
     command('edit Xfirst | autocmd BufLeave * ++once ++nested split remotesync://other/f')
     local buf = open(new_file('text\n'))
     eq({ 'text' }, n.buf_lines(buf))
     eq({ '' }, n.buf_lines(n.fn.bufnr('remotesync://other/f')))
+  end)
+
+  for name, case in pairs({
+    ['from an autocommand without "nested"'] = { '', 'lua' },
+    ['while \'eventignore\' is "all"'] = { '++nested set eventignore=all |', '' },
+  }) do
+    it('works ' .. name, function()
+      command('filetype on | edit Xfirst')
+      local path = new_file('text\n', '.lua')
+      local call = ('lua require("nvim.remotesync").open(%q, %q)'):format(addr, path)
+      command(('autocmd User Open ++once %s %s'):format(case[1], call))
+      command('doautocmd User Open')
+      command('set eventignore=')
+      eq({ addr, path }, { name_parts() })
+      eq({ 'text' }, n.buf_lines(0))
+      eq(case[2], api.nvim_get_option_value('filetype', {}))
+      feed('A!<Esc>')
+      command('write')
+      eq('text!\n', (t.read_file(path)))
+    end)
+  end
+
+  it('shows the error of a FileType autocommand, also from one without "nested"', function()
+    command('filetype on | autocmd FileType lua throw "boom"')
+    local path = new_file('text\n', '.lua')
+    local call = ('lua require("nvim.remotesync").open(%q, %q)'):format(addr, path)
+    command('autocmd User Open ++once ' .. call)
+    matches('boom', t.pcall_err(command, 'doautocmd User Open'))
+    eq({ 'text' }, n.buf_lines(0))
+    feed('A!<Esc>')
+    command('write')
+    eq('text!\n', (t.read_file(path)))
+  end)
+
+  it('never waits for a key, also from an autocommand without "nested"', function()
+    Screen.new(20, 5)
+    command('set shortmess=')
+    local call = ('lua require("nvim.remotesync").open(%q, %q)'):format(addr, new_file('text\n'))
+    command('autocmd User Open ++once ' .. call)
+    feed(':doautocmd User Open<CR>')
+    eq({ 'text' }, n.buf_lines(0))
+    eq('n', api.nvim_get_mode().mode) -- It is "r" while waiting for <Enter>.
+  end)
+
+  it('keeps window options which a FileType autocommand sets', function()
+    command('filetype on | edit Xfirst | autocmd FileType lua setlocal foldcolumn=3')
+    open(new_file('text\n', '.lua'))
+    eq('3', api.nvim_get_option_value('foldcolumn', {}))
+  end)
+
+  it('can open another file from a FileType autocommand', function()
+    command('filetype on')
+    local first, second = new_file('one\n', '.lua'), new_file('two\n', '.txt')
+    n.exec_lua(function(a, p)
+      vim.api.nvim_create_autocmd('FileType', {
+        pattern = 'lua',
+        once = true,
+        nested = true,
+        callback = function()
+          _G.other = require('nvim.remotesync').open(a, p)
+        end,
+      })
+    end, addr, second)
+    local buf = open(first)
+    local other = n.exec_lua('return _G.other')
+    eq({ { 'one' }, { 'two' } }, { n.buf_lines(buf), n.buf_lines(other) })
+  end)
+
+  it('makes the previous buffer the alternate file, also if it had \'bufhidden\' "wipe"', function()
+    command('edit Xfirst')
+    local first = api.nvim_get_current_buf()
+    open(new_file('text\n'))
+    eq(first, n.fn.bufnr('#'))
+    command('edit Xsecond | set bufhidden=wipe')
+    local wiped = api.nvim_get_current_buf()
+    open(new_file('text\n'))
+    eq(false, api.nvim_buf_is_valid(wiped))
+  end)
+
+  it('gives the reason if the question about unsaved changes is cancelled', function()
+    local screen = Screen.new(80, 10)
+    command('set confirm nohidden | call setline(1, "mine")')
+    local path = new_file('text\n')
+    local before = state()
+    n.exec_lua(function(a, p)
+      vim.keymap.set('n', 'x', function()
+        _G.result = { pcall(require('nvim.remotesync').open, a, p) }
+      end)
+    end, addr, path)
+    feed('x')
+    screen:expect({ any = 'Save changes' })
+    feed('c')
+    local ok, err = unpack(n.exec_lua('return _G.result'))
+    eq(false, ok)
+    matches(': :edit did not read the file$', err)
+    retry(nil, nil, function()
+      eq(before, state())
+    end)
   end)
 
   describe('fails, and changes nothing,', function()
@@ -439,6 +522,30 @@ describe('remotesync open()', function()
     it('if the window may not show another buffer', function()
       command('set winfixbuf')
       expect_error('^E1513: ', new_file(''))
+    end)
+
+    it('if the current buffer has unsaved changes and cannot be hidden', function()
+      command('set nohidden')
+      local path = new_file('text\n')
+      expect_error('E37: No write since last change', path)
+      command('set hidden')
+      open(path)
+      eq({ 'text' }, n.buf_lines(0))
+    end)
+
+    it('if an autocommand fails on leaving the current buffer', function()
+      command('autocmd BufLeave * throw "boom"')
+      expect_error('boom', new_file(''))
+    end)
+
+    it('keeping the buffer which :bdelete left', function()
+      local path = new_file('')
+      open(path)
+      command('bdelete | call setline(1, "mine") | set nohidden')
+      retry(nil, nil, function()
+        eq({}, socket_chans()) -- Or expect_error() compares with a channel which is closing.
+      end)
+      expect_error('E37: No write since last change', path)
     end)
 
     it('while text is locked', function()
