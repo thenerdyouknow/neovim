@@ -312,7 +312,7 @@ end
 local opening = {} -- The index is the buffer name.
 
 --- Handles |BufReadCmd|: puts the file of the remote into the buffer, and starts to send its edits.
---- If that fails, the buffer keeps the text which it had, and counts as modified.
+--- If that fails, the buffer keeps the text which it had, and that counts as modified.
 ---
 --- @param buf integer
 --- @param name string
@@ -337,12 +337,13 @@ local function read(buf, name)
       new = { chan = chan, file = file }
     end)
     if not ok then
-      -- As after a lost connection: |:write| can still save the text.
+      -- As after a lost connection: |:write| can still save the text. If there was none, the buffer
+      -- stays empty, and |:write| refuses.
       if old then
         set_text(buf, assert(old.lines))
         attach(old)
+        vim.bo[buf].modified = true
       end
-      vim.bo[buf].modified = true -- Also an empty buffer must not look like the file.
       local what = addr and ('%s on %s'):format(path, addr) or name
       util.echo_err(('cannot open %s: %s'):format(what, short_reason(err)))
       return
