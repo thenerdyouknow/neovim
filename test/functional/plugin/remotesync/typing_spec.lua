@@ -376,7 +376,7 @@ describe('remotesync typing', function()
     n.exec_lua(function()
       local notify = vim.rpcnotify
       vim.rpcnotify = function(chan, method, code, args)
-        args[3], args[4] = 5, 6
+        args[3], args[4] = 5, 6 -- first, last
         vim.rpcnotify = notify
         return notify(chan, method, code, args)
       end

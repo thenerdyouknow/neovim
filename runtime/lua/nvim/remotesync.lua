@@ -31,11 +31,13 @@ local save_code = [[
 --- @field chan integer The local channel which it came over.
 --- @field buf integer? The local buffer which it was read into.
 
---- A control character such as CR could make a message look like another one.
+--- Replaces control characters with spaces: one such as CR could make a message look like another
+--- one.
 ---
 --- @param text string
 --- @return string line
 local function one_line(text)
+  -- In PUC Lua "%c" would also match parts of other characters.
   return (text:gsub('[%z\1-\31\127]', ' '))
 end
 
@@ -67,8 +69,8 @@ local function request_file(chan, path, old_id)
     error('malformed answer from the remote', 0)
   end
   -- A remote-chosen path becomes a buffer name, which Nvim treats as a file path. Refuse
-  -- characters which are unsafe there. In PUC Lua "%c" would also match parts of other characters.
-  if file.path:find('[%z\1-\31\127`]') then
+  -- characters which are unsafe there.
+  if file.path:find('`') or one_line(file.path) ~= file.path then
     error('not a valid path', 0)
   end
   -- Only the checked fields: the others of `Fetched` are ours.
@@ -135,7 +137,8 @@ end
 --- @class (private) nvim.remotesync.Link
 --- @field buf integer
 --- @field name string Name of `buf` while it is the remote file.
---- @field chan integer Closed on unload, or once edits are no longer sent. |:write| replaces it.
+--- @field chan integer Closed on unload, and if an edit cannot be sent. |:write| replaces a closed
+--- one.
 --- @field id string Names the `Target` on the remote.
 --- @field sent string[]? The lines which the remote has. Nil if unknown: edits are not sent then.
 --- @field unloaded_lines string[]? The text which `buf` had when unloaded. Nil while attached.
@@ -317,47 +320,67 @@ local function set_text(buf, lines)
   end)
 end
 
---- What open() has fetched, for the |BufReadCmd| of its |:edit|.
+--- What open() has fetched, for the |BufReadCmd| of its |:edit|. So a failure there changes
+--- nothing.
 ---
 --- @type table<string, nvim.remotesync.Fetched>
 local opening = {} -- The index is the buffer name.
 
+--- Gets the file of a buffer name from its remote. Shows why if that fails.
+---
+--- @param name string
+--- @param old_id string? As for `_remote_open()`.
+--- @return nvim.remotesync.Fetched?
+local function fetch_named(name, old_id)
+  local what = name
+  local ok, result = pcall(function()
+    local addr, path = parse_name(name)
+    what = ('%s on %s'):format(path, addr)
+    return fetch(addr, path, old_id)
+  end)
+  if ok then
+    return result
+  end
+  -- The address was decoded, so it can have control characters.
+  util.echo_err(('cannot open %s: %s'):format(one_line(what), short_reason(result)))
+end
+
+--- @param buf integer
+local function detect_filetype(buf)
+  if vim.fn.exists('#filetypedetect#BufRead') == 1 then
+    api.nvim_exec_autocmds('BufRead', { group = 'filetypedetect', buf = buf })
+  end
+end
+
 --- Handles |BufReadCmd|: puts the file of the remote into the buffer, and starts to send its edits.
---- If that fails, a buffer which had text keeps it, and that counts as modified.
+--- If that fails, a buffer which was read before keeps its text, and that counts as modified.
 ---
 --- @param buf integer
 --- @param name string
 local function read(buf, name)
-  local old = links[buf] --- @type nvim.remotesync.Link?
+  local link = links[buf] --- @type nvim.remotesync.Link?
   -- Only :doautocmd reads a buffer which is still attached: there is nothing to do.
-  if old and not old.unloaded_lines then
+  if link and not link.unloaded_lines then
     return
   end
+  -- After a rename, the text and the id of the link are of another file.
+  local old = link and link.name == name and link or nil
   vim.bo[buf].buftype = 'acwrite'
   vim.bo[buf].swapfile = false
   vim.bo[buf].modeline = false -- The remote must not set options.
 
-  -- open() has fetched the file before its :edit, so that a failure there changes nothing.
   local file = opening[name]
   opening[name] = nil -- An autocommand can read the buffer again, which needs a new connection.
+  file = file or fetch_named(name, old and old.id)
   if not file then
-    local addr, path --- @type string?, string?
-    local ok, err = pcall(function()
-      addr, path = parse_name(name)
-      file = fetch(addr, path, old and old.id)
-    end)
-    if not ok then
-      -- As after a lost connection: |:write| can still save the text. If there was none, the buffer
-      -- stays empty, and |:write| refuses.
-      if old then
-        set_text(buf, assert(old.unloaded_lines))
-        attach(old)
-      end
-      local what = addr and ('%s on %s'):format(path, addr) or name
-      -- The address was decoded, so it can have control characters.
-      util.echo_err(('cannot open %s: %s'):format(one_line(what), short_reason(err)))
-      return
+    -- As after a lost connection: |:write| can still save the text. If there was none, the buffer
+    -- stays empty, and |:write| refuses.
+    if old then
+      set_text(buf, assert(old.unloaded_lines))
+      attach(old)
+      detect_filetype(buf)
     end
+    return
   end
   file.buf = buf
 
@@ -365,9 +388,7 @@ local function read(buf, name)
   local sent = api.nvim_buf_get_lines(buf, 0, -1, true)
   attach({ buf = buf, name = name, chan = file.chan, id = file.id, sent = sent })
   vim.bo[buf].modified = file.modified
-  if vim.fn.exists('#filetypedetect#BufRead') == 1 then
-    api.nvim_exec_autocmds('BufRead', { group = 'filetypedetect', buf = buf })
-  end
+  detect_filetype(buf)
 end
 
 --- Shows a fetched file. Lets |:edit| do that, so that windows, other buffers and autocommands
@@ -454,15 +475,16 @@ end)
 --- @class (private) nvim.remotesync.Target
 --- @field buf integer
 --- @field name string Name of `buf` when it was opened. A renamed buffer is another file.
---- @field tick integer? 'changedtick' after the last edit or save. Nil once an edit was dropped.
+--- @field tick integer? 'changedtick' after the last edit or save. Nil once an edit was dropped, or
+--- a save which needed "!" did not finish.
 --- @field chan integer The newest local channel. What older ones deliver late is refused.
---- @field is_ours boolean? Unsaved changes of `buf` can only come from this local buffer.
+--- @field was_clean boolean? `buf` had no unsaved changes at the open, or was saved since.
 
 --- The index is the id, which is random: after a restart it must not name another file.
 local targets = {} --- @type table<string, nvim.remotesync.Target>
 
 --- Hash of the file when a buffer was last read from it or saved to it. File times are too coarse
---- on some systems to notice every change.
+--- on some systems to notice every change. "" from a save which needed "!" until it succeeds.
 local hashes = {} --- @type table<integer, string>
 
 --- Gets the hash of a file. Raises an error for anything but a readable regular file or a missing
@@ -575,7 +597,7 @@ function M._remote_open(path, chan, old_id)
     end
     old.chan = chan -- Edits which arrive late, over the replaced connection, are dropped.
     -- Reading again drops unsaved changes which only that local buffer made.
-    if old.is_ours and is_buf_unchanged(old) then
+    if old.was_clean and is_buf_unchanged(old) then
       vim.bo[old.buf].modified = false
     end
   end
@@ -587,7 +609,7 @@ function M._remote_open(path, chan, old_id)
     name = name,
     tick = api.nvim_buf_get_changedtick(buf),
     chan = chan,
-    is_ours = not vim.bo[buf].modified,
+    was_clean = not vim.bo[buf].modified,
   }
   return {
     id = id,
@@ -637,10 +659,10 @@ function M._remote_save(id, chan, path, lines, force)
   if target and chan < target.chan then
     error('a newer connection has saved', 0)
   end
-  local is_untouched = target
+  local is_current = target
     and is_buf_unchanged(target)
     and hashes[target.buf] == hash_file(target.name)
-  if not is_untouched then
+  if not is_current then
     if not force then
       local reason = target and 'something else changed it on the remote'
         or 'the remote no longer knows this buffer'
@@ -649,7 +671,9 @@ function M._remote_save(id, chan, path, lines, force)
     local buf = load(target and target.name or path) -- It may have been closed.
     target = target or { name = api.nvim_buf_get_name(buf) }
     target.buf = buf
-    target.tick = nil -- If this save fails, the next one needs "!" again.
+    -- If this save fails, the next one needs "!" again, also after opening or reading anew.
+    hashes[buf] = ''
+    target.tick = nil -- It may be a new buffer, whose 'changedtick' says nothing yet.
     targets[id] = target
   end
   target.chan = chan
@@ -673,7 +697,7 @@ function M._remote_save(id, chan, path, lines, force)
   end
   -- Also after a failure, unless "!" was needed: what this save changed does not count as a change
   -- by something else.
-  if ok or is_untouched then
+  if ok or is_current then
     target.tick = api.nvim_buf_get_changedtick(buf)
     local hash = hash_file(target.name)
     -- A failed save can leave the change of another program in the file. That one must not count as
@@ -687,7 +711,7 @@ function M._remote_save(id, chan, path, lines, force)
   elseif vim.bo[buf].modified then
     error('the remote buffer still has unsaved changes (is a character not in its encoding?)', 0)
   end
-  target.is_ours = true
+  target.was_clean = true
   local text = get_text(buf)
   return {
     size = vim.fn.getfsize(target.name),

@@ -529,7 +529,7 @@ describe('remotesync :write', function()
       on_remote_buf(path, 'autocmd BufWritePre * ++once file ' .. other)
       feed('ccmine<Esc>')
       expect_refused('write', closed, path)
-      eq('one\n', read(path))
+      eq({ 'one\n', 'mine\n' }, { read(path), read(other) })
       command('write!')
       expect_saved(path, 'mine\n')
     end)
@@ -631,6 +631,43 @@ describe('remotesync :write', function()
       eq(text, read(path))
     end)
   end
+
+  describe('after a failed :write! over the change of another program, :edit!', function()
+    --- @return string path
+    local function fail_to_overwrite()
+      local path = open_one()
+      t.write_file(path, 'theirs\n', true)
+      on_remote_buf(path, 'autocmd BufWritePre * ++once throw "boom"')
+      expect_refused('write!', 'BufWritePre .*: boom', path)
+      command('edit!')
+      eq({ 'one' }, n.buf_lines(0))
+      eq(true, is_modified())
+      return path
+    end
+
+    it('does not let :write overwrite it', function()
+      local path = fail_to_overwrite()
+      expect_refused('write', changed, path)
+      eq('theirs\n', read(path))
+      command('write!')
+      expect_saved(path, 'one\n')
+    end)
+
+    it('does not let another local Nvim overwrite it', function()
+      local path = fail_to_overwrite()
+      local other = n.new_session(true)
+      local ok, err, modified = unpack(exec_lua_in(other, 2, function(a, p)
+        require('nvim.remotesync').open(a, p)
+        local modified = vim.bo.modified
+        local ok, err = pcall(vim.cmd.write)
+        return { ok, err, modified }
+      end, addr, path))
+      eq({ false, true }, { ok, modified })
+      matches('something else changed it on the remote', err)
+      eq('theirs\n', read(path))
+      other:close()
+    end)
+  end)
 
   describe('if the remote does not answer in time,', function()
     --- @param timeout integer

@@ -334,7 +334,7 @@ describe('remotesync open()', function()
     local path = new_file('text\n')
     local buf = open(path)
     expect_error('^it is already open$', path)
-    for _, cmd in ipairs({ 'bdelete! ', 'bwipeout! ' }) do
+    for _, cmd in ipairs({ 'bdelete ', 'bdelete! ', 'bwipeout! ' }) do
       command(cmd .. buf)
       buf = open(path)
       eq({ 'text' }, n.buf_lines(0))

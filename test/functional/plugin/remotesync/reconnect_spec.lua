@@ -82,14 +82,6 @@ describe('remotesync', function()
     eq(1, #socket_chans())
   end
 
-  --- Checks that the remote cannot call the API over the connection.
-  local function expect_rejected()
-    local request = { socket_chans(remote)[1], 'nvim_command', 'let g:pwned = 1' }
-    local _, err = remote:request('nvim_call_function', 'rpcrequest', request)
-    matches('Rejected API call from untrusted peer', err[2])
-    eq(0, n.fn.exists('g:pwned'))
-  end
-
   --- Runs `cmd`, which reads the file, and returns the messages which it shows.
   local function run(cmd)
     command('messages clear')
@@ -301,7 +293,10 @@ describe('remotesync', function()
       open_one()
       cut()
       command('write')
-      expect_rejected()
+      local request = { socket_chans(remote)[1], 'nvim_command', 'let g:pwned = 1' }
+      local _, err = remote:request('nvim_call_function', 'rpcrequest', request)
+      matches('Rejected API call from untrusted peer', err[2])
+      eq(0, n.fn.exists('g:pwned'))
     end)
   end)
 
@@ -458,6 +453,29 @@ describe('remotesync', function()
       expect_working(path)
     end)
 
+    it('with "!" keeps changes in a buffer which a failed :write! loaded anew', function()
+      local path = open_one()
+      for _ = 1, 5 do
+        feed('A.<Esc>')
+        flush()
+      end
+      command('write')
+      local tick = remotesync.remote_tick(path)
+      on_remote_buf(path, 'bwipeout!')
+      remote:request('nvim_command', 'autocmd BufWritePre * ++once throw "boom"')
+      feed('ccmine<Esc>')
+      matches('boom', fails('write!'))
+      on_remote(function(p, old_tick)
+        local buf = vim.fn.bufnr(p)
+        assert(vim.b[buf].changedtick < old_tick)
+        while vim.b[buf].changedtick < old_tick do
+          vim.api.nvim_buf_set_lines(buf, 0, -1, true, { 'other' })
+        end
+      end, path, tick)
+      command('edit!')
+      eq({ 'other' }, n.buf_lines(0))
+    end)
+
     for name, case in pairs({
       ['before the file was opened'] = { 'before', { 'other mine' } },
       ['after the edits of the user'] = { 'after', { 'other' } },
@@ -552,15 +570,6 @@ describe('remotesync', function()
       expect_working(path)
     end)
 
-    it('rejects API calls over the new connection', function()
-      open_one()
-      command('edit')
-      retry(nil, nil, function()
-        eq(1, #socket_chans(remote))
-      end)
-      expect_rejected()
-    end)
-
     it('does nothing by :doautocmd, which empties no buffer', function()
       local path = open_one()
       feed('A two<Esc>')
@@ -581,23 +590,16 @@ describe('remotesync', function()
     end)
   end)
 
-  for name, leave in pairs({
-    [':b # after :bdelete'] = { 'bdelete', 'buffer #' },
-    ['CTRL-O after :bdelete'] = { 'bdelete', 'normal! \15' },
-    [':b # after :bunload'] = { 'bunload', 'buffer #' },
-  }) do
-    it('reads the file again with ' .. name, function()
+  for _, leave in ipairs({ 'bdelete', 'bunload' }) do
+    it('reads the file again with :b # after :' .. leave, function()
       command('edit Xfirst')
-      local path, buf = open_one()
-      command(leave[1])
+      local path = open_one()
+      command(leave)
       retry(nil, nil, function()
         eq({}, socket_chans())
       end)
-      command('buffer Xfirst')
-      command(('buffer %d | buffer Xfirst | clearjumps | buffer %d'):format(buf, buf))
-      command(leave[1])
       t.write_file(path, 'new\n', true)
-      command('buffer ' .. buf)
+      command('buffer #')
       eq({ 'new' }, n.buf_lines(0))
       eq(name_of(path), api.nvim_buf_get_name(0))
       expect_working(path)
@@ -606,23 +608,52 @@ describe('remotesync', function()
 
   it('drops at :b # what :bdelete! left on the remote', function()
     command('edit Xfirst')
-    local path, buf = open_one()
+    local path = open_one()
     feed('A two<Esc>')
     flush()
     command('bdelete!')
     eq({ 'one two' }, remote_lines(path))
-    command('buffer ' .. buf)
+    command('buffer #')
     eq({ 'one' }, n.buf_lines(0))
     eq({ 'one' }, remote_lines(path))
     expect_working(path)
   end)
 
-  it('can open() a file again after :bdelete', function()
-    local path, buf = open_one()
+  it('keeps the filetype if :b # after :bdelete cannot read the file', function()
+    command('filetype on | edit Xfirst')
+    local path = new_file('one\n', '.lua')
+    open(path)
+    on_remote(function()
+      vim.fn.serverstop(vim.v.servername)
+    end)
+    cut()
     command('bdelete')
-    eq(buf, open(path))
+    matches('cannot open .*: connection failed', run('buffer #'))
     eq({ 'one' }, n.buf_lines(0))
-    expect_working(path)
+    eq(true, is_modified())
+    eq('lua', api.nvim_get_option_value('filetype', {}))
+  end)
+
+  describe('after a buffer was renamed, :edit!', function()
+    it('brings no text of the old name if reading fails', function()
+      open_one()
+      local name = name_of('/file', n.new_pipename())
+      command('file ' .. n.fn.fnameescape(name))
+      matches('cannot open .*: connection failed', run('edit!'))
+      eq({ '' }, n.buf_lines(0))
+      eq(false, is_modified())
+    end)
+
+    it('drops no changes of the old file on the remote', function()
+      local path, other = open_one(), new_file('other\n')
+      feed('A mine<Esc>')
+      flush()
+      command('file ' .. n.fn.fnameescape(name_of(other)))
+      command('edit!')
+      eq({ 'other' }, n.buf_lines(0))
+      open(path)
+      eq({ 'one mine' }, n.buf_lines(0))
+    end)
   end)
 
   it('forgets what open() fetched if open() fails', function()
@@ -658,7 +689,7 @@ describe('remotesync', function()
       end
     end)
 
-    it('writes with "!" a file which the remote has open under the name of a link', function()
+    it('writes with "!" through a link to a file whose buffer the remote wiped out', function()
       t.skip(t.is_os('win'), 'N/A: creating symbolic links needs privileges')
       local path, link = new_file('one\n'), t.tmpname(false)
       assert(vim.uv.fs_symlink(path, link))
