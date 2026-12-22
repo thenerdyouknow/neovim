@@ -7,7 +7,8 @@ local M = {}
 local remote --- @type test.Session
 local addr --- @type string
 
---- Starts the local Nvim, and a second one as the remote. The test must close the remote.
+--- Starts the local Nvim, and a second one as the remote. The test must close the remote. The other
+--- functions use the remote started last.
 ---
 --- @return test.Session remote
 --- @return string addr
@@ -19,7 +20,7 @@ function M.start()
   return remote, addr
 end
 
---- Like `n.exec_lua()`, which runs code in the local Nvim.
+--- Runs code in the remote, as `n.exec_lua()` does in the local Nvim.
 function M.on_remote(fn, ...)
   return exec_lua_in(remote, 2, fn, ...)
 end
@@ -51,7 +52,7 @@ function M.socket_chans(session)
   local ids = {} --- @type integer[]
   local _, chans = (session or n.get_session()):request('nvim_list_chans')
   for _, chan in ipairs(chans) do
-    if chan.stream == 'socket' then
+    if chan.stream == 'socket' and not chan.internal then -- A terminal is internal.
       table.insert(ids, chan.id)
     end
   end

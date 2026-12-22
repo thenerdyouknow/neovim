@@ -46,37 +46,75 @@ local function fetch(chan, path)
   return file
 end
 
---- Sends every edit of `buf` to the remote, without waiting. Closes `chan` when `buf` is unloaded,
---- or edited after it was renamed.
+--- Finds the range of lines to replace, and the new lines for it, to turn `old` into `new`.
+---
+--- @param old string[]
+--- @param new string[]
+--- @return integer first
+--- @return integer last
+--- @return string[] lines
+local function diff(old, new)
+  local first, last, new_last = 0, #old, #new
+  while first < last and old[first + 1] == new[first + 1] do
+    first = first + 1
+  end
+  while last > first and new_last > first and old[last] == new[new_last] do
+    last, new_last = last - 1, new_last - 1
+  end
+  return first, last, vim.list_slice(new, first + 1, new_last)
+end
+
+--- Sends the edits of `buf` to the remote, without waiting. Closes `chan` when `buf` is unloaded,
+--- or edited after it became something else than the remote file.
 ---
 --- @param buf integer
---- @param name string Name of `buf` as long as it is the remote file.
+--- @param name string Name which `buf` is about to get. Edits are sent only while it has it.
 --- @param chan integer
 --- @param id integer
 local function attach(buf, name, chan, id)
-  local remote_count = api.nvim_buf_line_count(buf)
-  api.nvim_buf_attach(buf, false, {
-    on_lines = function(_, _, _, first, last, new_last)
-      -- Nvim reports some changes of an empty buffer wrongly: |:append| removes the empty line
-      -- without telling. Then the line counts do not add up, and the whole text is sent.
-      local count = api.nvim_buf_line_count(buf)
-      if remote_count - last + new_last ~= count then
-        first, last, new_last = 0, -1, -1
-      end
-      remote_count = count
+  --- The lines which the remote has. Nil once nothing is sent any more.
+  local sent = api.nvim_buf_get_lines(buf, 0, -1, true) --- @type string[]?
+  local is_scheduled = false
 
-      local edit = { id, first, last, api.nvim_buf_get_lines(buf, first, new_last, true) }
-      -- A renamed buffer is another file, and its text must stay here.
-      local is_renamed = api.nvim_buf_get_name(buf) ~= name
-      if is_renamed or not pcall(vim.rpcnotify, chan, 'nvim_exec_lua', edit_code, edit) then
-        vim.fn.chanclose(chan)
-        util.notify('remotesync', 'edits are no longer sent to the remote', vim.log.levels.WARN)
-        return true -- Detach, so that this is said only once.
+  local function stop()
+    sent = nil
+    vim.fn.chanclose(chan)
+  end
+
+  local function send_changes()
+    is_scheduled = false
+    if not sent then
+      return
+    end
+    local current = api.nvim_buf_get_lines(buf, 0, -1, true)
+    local first, last, lines = diff(sent, current)
+    if first == last and #lines == 0 then
+      return
+    end
+    -- The text of another file, or of a terminal, must stay here.
+    local is_remote_file = api.nvim_buf_get_name(buf) == name and vim.bo[buf].buftype == 'acwrite'
+    local edit = { id, first, last, lines }
+    if is_remote_file and pcall(vim.rpcnotify, chan, 'nvim_exec_lua', edit_code, edit) then
+      sent = current
+    else
+      stop()
+      util.notify('remotesync', 'edits are no longer sent to the remote', vim.log.levels.WARN)
+    end
+  end
+
+  api.nvim_buf_attach(buf, false, {
+    -- While a preview of 'inccommand' is shown, real edits are reported only with this. The preview
+    -- itself is never sent: Nvim takes it back before it runs scheduled functions.
+    preview = true,
+    -- Only says that something changed: the reported line numbers are not always right. Comparing
+    -- all lines is slow, so do it once for all changes of a command.
+    on_lines = function()
+      if not is_scheduled then
+        is_scheduled = true
+        vim.schedule(send_changes)
       end
     end,
-    on_detach = function()
-      vim.fn.chanclose(chan)
-    end,
+    on_detach = stop,
   })
 end
 
@@ -148,11 +186,11 @@ end
 ---
 --- @class (private) nvim.remotesync.Target
 --- @field buf integer
---- @field tick integer 'changedtick' after the last edit.
+--- @field name string Name of `buf` when it was opened. A renamed buffer is another file.
+--- @field tick integer? 'changedtick' after the last edit. Nil once an edit was dropped.
 
---- Only used on the remote.
-local targets = {} --- @type table<integer, nvim.remotesync.Target>
-local last_id = 0
+--- Only used on the remote. The index is the id.
+local targets = {} --- @type nvim.remotesync.Target[]
 
 --- Gets the text of a file, loading it if needed. Runs on the remote.
 ---
@@ -179,11 +217,11 @@ function M._remote_open(path)
     api.nvim_buf_delete(buf, { force = true, unload = true })
     error(err, 0)
   end
-  last_id = last_id + 1
-  targets[last_id] = { buf = buf, tick = api.nvim_buf_get_changedtick(buf) }
+  name = api.nvim_buf_get_name(buf)
+  table.insert(targets, { buf = buf, name = name, tick = api.nvim_buf_get_changedtick(buf) })
   return {
-    id = last_id,
-    path = api.nvim_buf_get_name(buf),
+    id = #targets,
+    path = name,
     text = table.concat(api.nvim_buf_get_lines(buf, 0, -1, true), '\n'),
     modified = vim.bo[buf].modified,
   }
@@ -197,14 +235,14 @@ end
 --- @param last integer
 --- @param lines string[]
 function M._remote_edit(id, first, last, lines)
-  local target = targets[id]
-  local is_unchanged = target
-    and api.nvim_buf_is_loaded(target.buf)
+  local target = assert(targets[id])
+  local is_unchanged = api.nvim_buf_is_loaded(target.buf)
+    and api.nvim_buf_get_name(target.buf) == target.name
     and api.nvim_buf_get_changedtick(target.buf) == target.tick
   if is_unchanged and pcall(api.nvim_buf_set_lines, target.buf, first, last, true, lines) then
     target.tick = api.nvim_buf_get_changedtick(target.buf)
   else
-    targets[id] = nil
+    target.tick = nil
   end
 end
 
