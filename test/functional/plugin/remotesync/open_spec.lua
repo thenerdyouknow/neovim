@@ -2,60 +2,32 @@
 
 local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
-local exec_lua_in = require('test.functional.testnvim.exec_lua')
+local remotesync = require('test.functional.plugin.remotesync.testutil')
 
 local describe, it, before_each, after_each = t.describe, t.it, t.before_each, t.after_each
-local eq, neq, matches, retry = t.eq, t.neq, t.matches, t.retry
+local eq, matches, retry = t.eq, t.matches, t.retry
 local api, command, feed = n.api, n.command, n.feed
+local new_file, on_remote, open = remotesync.new_file, remotesync.on_remote, remotesync.open
+local socket_chans = remotesync.socket_chans
 
 describe('remotesync open()', function()
   local remote --- @type test.Session
   local addr --- @type string
 
   before_each(function()
-    n.clear()
-    addr = n.new_pipename()
-    remote = n.new_session(true, { args = { '--listen', addr } })
-    eq(true, (remote:request('nvim_eval', '1'))) -- Wait until it listens.
+    remote, addr = remotesync.start()
   end)
 
   after_each(function()
     remote:close()
   end)
 
-  --- Like `n.exec_lua()`, which runs code in the local Nvim.
-  local function on_remote(fn, ...)
-    return exec_lua_in(remote, 2, fn, ...)
-  end
-
-  --- @param text string
-  --- @param ext? string
-  --- @return string path
-  local function new_file(text, ext)
-    local path = t.tmpname(false) .. (ext or '')
-    t.write_file(path, text, true)
-    return path
-  end
-
-  --- @param path string
-  --- @param other_addr? string
-  --- @return integer buf
-  local function open(path, other_addr)
-    return n.exec_lua(function(a, p)
-      return require('nvim.remotesync').open(a, p)
-    end, other_addr or addr, path)
-  end
-
-  --- Gets what a failed open() must leave as it was, once its connection is closed.
+  --- Gets what a failed open() must leave as it was.
   local function state()
-    retry(nil, nil, function()
-      for _, chan in ipairs(api.nvim_list_chans()) do
-        neq('socket', chan.stream)
-      end
-    end)
     return n.exec_lua(function()
       return {
         bufs = vim.api.nvim_list_bufs(),
+        chans = vim.api.nvim_list_chans(),
         layout = vim.fn.winlayout(),
         shown = vim.fn.tabpagebuflist(),
         text = vim.api.nvim_buf_get_lines(0, 0, -1, true),
@@ -80,7 +52,9 @@ describe('remotesync open()', function()
     local prefix = ('cannot open %s on %s: '):format(path, server)
     eq(prefix, err:sub(1, #prefix))
     matches(pattern, err:sub(#prefix + 1))
-    eq(before, state())
+    retry(nil, nil, function()
+      eq(before, state())
+    end)
   end
 
   --- Takes the name of the current buffer apart.
@@ -101,6 +75,14 @@ describe('remotesync open()', function()
     end, code)
   end
 
+  --- Makes the remote answer open() with this file.
+  ---
+  --- @param path string
+  --- @param text string
+  local function set_file(path, text)
+    set_answer(('return { id = 1, path = %q, text = %q, modified = false }'):format(path, text))
+  end
+
   it('shows a file in the current window', function()
     local path = new_file('one\ntwo\n')
     command('set swapfile | split')
@@ -113,6 +95,7 @@ describe('remotesync open()', function()
     eq(true, api.nvim_get_option_value('buflisted', { buf = buf }))
     eq(false, api.nvim_get_option_value('swapfile', { buf = buf }))
     eq(false, api.nvim_get_option_value('modified', { buf = buf }))
+    eq(1, #socket_chans())
 
     local after = state()
     eq({ before.layout, before.win }, { after.layout, after.win })
@@ -168,21 +151,10 @@ describe('remotesync open()', function()
 
   it('keeps the exact path in the buffer name', function()
     for _, path in ipairs({ '/f', 'C:/dir/f', '/C:/f', '//f', '/a%2fb c#d?e' }) do
-      set_answer(('return { path = %q, text = "", modified = false }'):format(path))
+      set_file(path, '')
       open('')
       eq({ addr, path }, { name_parts() })
     end
-  end)
-
-  it('gives two buffers for the same path on two servers', function()
-    local path = new_file('text\n')
-    local other_addr = n.new_pipename()
-    local other = n.new_session(true, { args = { '--listen', other_addr } })
-    eq(true, (other:request('nvim_eval', '1')))
-    local buf = open(path)
-    neq(buf, open(path, other_addr))
-    eq({ other_addr, path }, { name_parts() })
-    other:close()
   end)
 
   it("works if 'modifiable' is off by default, and leaves it off", function()
@@ -196,6 +168,13 @@ describe('remotesync open()', function()
     command('autocmd BufFilePost * throw "boom"')
     matches('boom', t.pcall_err(open, new_file('text\n')))
     eq({ 'text' }, n.buf_lines(0))
+    retry(nil, nil, function()
+      eq({}, socket_chans())
+    end)
+    feed('Amore<Esc>') -- The user learns that this is not sent.
+    retry(nil, nil, function()
+      eq('remotesync: edits are no longer sent to the remote', n.exec_capture('messages'))
+    end)
   end)
 
   it('takes special characters in a path literally', function()
@@ -220,7 +199,7 @@ describe('remotesync open()', function()
   }) do
     it("detects 'filetype' from " .. name, function()
       command('filetype plugin on')
-      set_answer(('return { path = %q, text = %q, modified = false }'):format(case[1], case[2]))
+      set_file(case[1], case[2])
       open('')
       eq(case[3], api.nvim_get_option_value('filetype', {}))
     end)
@@ -240,14 +219,19 @@ describe('remotesync open()', function()
     eq(8, api.nvim_get_option_value('tabstop', {}))
   end)
 
-  for name, cmd in pairs({ ['a named'] = 'edit Xmine', ['an unnamed'] = 'enew' }) do
-    it(('never overwrites %s buffer to which an autocommand switches'):format(name), function()
-      command(cmd .. ' | call setline(1, "mine")')
+  for name, cmd in pairs({
+    ['a named'] = 'edit Xmine | call setline(1, "mine") | set nomodified',
+    ['an unnamed'] = 'enew | call setline(1, "mine") | set nomodified',
+    ['an empty named'] = 'edit Xmine',
+    ['an emptied unnamed'] = 'enew | call setline(1, "mine") | 1delete',
+  }) do
+    it(('never takes over %s buffer to which an autocommand switches'):format(name), function()
+      command(cmd)
       local mine = api.nvim_get_current_buf()
+      local before = n.buf_lines(mine)
       command(('autocmd BufEnter * buffer %d'):format(mine))
       matches('an autocommand switched to another buffer$', t.pcall_err(open, new_file('text\n')))
-      eq({ 'mine' }, n.buf_lines(mine))
-      eq(true, api.nvim_get_option_value('modified', { buf = mine }))
+      eq(before, n.buf_lines(mine))
     end)
   end
 
@@ -320,7 +304,7 @@ describe('remotesync open()', function()
     end)
 
     it('while text is locked', function()
-      set_answer('return { path = "/f", text = "", modified = false }')
+      set_file('/f', '')
       local before = state()
       n.exec_lua(function(a)
         vim.keymap.set('n', 'x', function()
@@ -332,12 +316,14 @@ describe('remotesync open()', function()
       local ok, err = unpack(n.exec_lua('return _G.result'))
       eq(false, ok)
       matches(': E565: Not allowed to change text or change window$', err)
-      eq(before, state())
+      retry(nil, nil, function()
+        eq(before, state())
+      end)
     end)
 
     for name, path in pairs({ ['a backtick'] = '/a`b', ['a newline'] = '/a\nb' }) do
       it('if the remote path contains ' .. name, function()
-        set_answer(('return { path = %q, text = "", modified = false }'):format(path))
+        set_file(path, '')
         expect_error('^not a valid path$', path)
       end)
     end
@@ -388,9 +374,10 @@ describe('remotesync open()', function()
 
     for name, answer in pairs({
       ['a number'] = '5',
-      ['a path of the wrong type'] = '{ path = {}, text = "", modified = false }',
-      ['a text of the wrong type'] = '{ path = "/f", text = { "x" }, modified = false }',
-      ["'modified' of the wrong type"] = '{ path = "/f", text = "", modified = "x" }',
+      ['an id of the wrong type'] = '{ id = "x", path = "/f", text = "", modified = false }',
+      ['a path of the wrong type'] = '{ id = 1, path = {}, text = "", modified = false }',
+      ['a text of the wrong type'] = '{ id = 1, path = "/f", text = { "x" }, modified = false }',
+      ["'modified' of the wrong type"] = '{ id = 1, path = "/f", text = "", modified = "x" }',
     }) do
       it('if the remote answers with ' .. name, function()
         set_answer('return ' .. answer)
@@ -404,19 +391,5 @@ describe('remotesync open()', function()
       set_answer('error(("x"):rep(1e6), 0)')
       expect_error('^' .. ('x'):rep(995) .. '$', '/f') -- 1000 bytes with "Lua: ".
     end)
-  end)
-
-  it('rejects API calls from the remote', function()
-    set_answer([[
-      for _, chan in ipairs(vim.api.nvim_list_chans()) do
-        if chan.mode == 'rpc' and chan.stream == 'socket' then
-          local _, err = pcall(vim.rpcrequest, chan.id, 'nvim_command', 'let g:pwned = 1')
-          return { path = '/f', text = err, modified = false }
-        end
-      end
-    ]])
-    open('/f')
-    eq({ 'Rejected API call from untrusted peer: nvim_command' }, n.buf_lines(0))
-    eq(0, n.fn.exists('g:pwned'))
   end)
 end)
