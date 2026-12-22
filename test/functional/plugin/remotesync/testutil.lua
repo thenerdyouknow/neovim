@@ -73,14 +73,17 @@ function M.new_file(text, ext)
   return path
 end
 
---- Opens a file of the remote in the local Nvim.
+--- Opens a file of the remote in the local Nvim, and waits until it has asked the remote for
+--- changes, as it does after entering a buffer. So a test can then change the remote.
 ---
 --- @param path string
 --- @return integer buf
 function M.open(path)
-  return n.exec_lua(function(a, p)
+  local buf = n.exec_lua(function(a, p)
     return require('nvim.remotesync').open(a, p)
   end, addr, path)
+  n.api.nvim_eval('1') -- Answered after the check.
+  return buf
 end
 
 --- Gets the IDs of the open socket channels.
