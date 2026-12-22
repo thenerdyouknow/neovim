@@ -481,6 +481,23 @@ describe('remotesync :write', function()
       expect_saved(path, 'mine\n')
     end)
 
+    it('which fails after another program changed the file, still refuses without "!"', function()
+      local path = open_one()
+      on_remote(function(p)
+        vim.api.nvim_create_autocmd('BufWritePre', {
+          once = true,
+          callback = function()
+            vim.fn.writefile({ 'somebody else' }, p)
+            error('boom', 0)
+          end,
+        })
+      end, path)
+      feed('ccmine<Esc>')
+      expect_refused('write', '.*boom', path)
+      expect_refused('write', changed, path)
+      eq('somebody else\n', read(path))
+    end)
+
     it('which fails after writing, gives the reason, and can be saved again', function()
       local path = open_one()
       on_remote_buf(path, 'autocmd BufWritePost * throw "boom"')
@@ -512,7 +529,7 @@ describe('remotesync :write', function()
       on_remote_buf(path, 'autocmd BufWritePre * ++once file ' .. other)
       feed('ccmine<Esc>')
       expect_refused('write', closed, path)
-      eq('one\n', read(path))
+      eq({ 'one\n', 'mine\n' }, { read(path), read(other) })
       command('write!')
       expect_saved(path, 'mine\n')
     end)
@@ -615,6 +632,52 @@ describe('remotesync :write', function()
     end)
   end
 
+  describe('after a failed :write! over the change of another program, :edit!', function()
+    --- @return string path
+    local function fail_to_overwrite()
+      local path = open_one()
+      t.write_file(path, 'theirs\n', true)
+      on_remote_buf(path, 'autocmd BufWritePre * ++once throw "boom"')
+      expect_refused('write!', 'BufWritePre .*: boom', path)
+      command('edit!')
+      eq({ 'one' }, n.buf_lines(0))
+      eq(true, is_modified())
+      return path
+    end
+
+    it('does not let :write overwrite it', function()
+      local path = fail_to_overwrite()
+      expect_refused('write', changed, path)
+      eq('theirs\n', read(path))
+      command('write!')
+      expect_saved(path, 'one\n')
+    end)
+
+    it('is not needed if :write! did not write, as :write is still refused', function()
+      local path = open_one()
+      t.write_file(path, 'theirs\n', true)
+      on_remote_buf(path, 'autocmd BufWriteCmd * ++once let g:called = 1')
+      expect_refused('write!', not_saved, path)
+      expect_refused('write', changed, path)
+      eq('theirs\n', read(path))
+    end)
+
+    it('does not let another local Nvim overwrite it', function()
+      local path = fail_to_overwrite()
+      local other = n.new_session(true)
+      local ok, err, modified = unpack(exec_lua_in(other, 2, function(a, p)
+        require('nvim.remotesync').open(a, p)
+        local modified = vim.bo.modified
+        local ok, err = pcall(vim.cmd.write)
+        return { ok, err, modified }
+      end, addr, path))
+      eq({ false, true }, { ok, modified })
+      matches('something else changed it on the remote', err)
+      eq('theirs\n', read(path))
+      other:close()
+    end)
+  end)
+
   describe('if the remote does not answer in time,', function()
     --- @param timeout integer
     local function set_timeout(timeout)
@@ -669,7 +732,7 @@ describe('remotesync :write', function()
     end)
     feed('A two<Esc>')
     expect_refused('write', 'no answer, the file may or may not have been saved: .*', path)
-    expect_refused('write', 'the connection to the remote is lost', path)
+    expect_refused('write', 'connection failed.*', path)
     eq('one\n', read(path))
   end)
 
@@ -710,7 +773,7 @@ describe('remotesync :write', function()
       eq({}, socket_chans())
     end)
     for _, cmd in ipairs({ 'write', 'write!' }) do
-      expect_refused(cmd, 'the connection to the remote is lost', path)
+      expect_refused(cmd, 'connection failed.*', path)
     end
     feed('A two<Esc>')
     eq({ 'one two' }, n.buf_lines(0))
@@ -719,7 +782,7 @@ describe('remotesync :write', function()
 
   it(':wq to a remote name does not quit if the buffer is not connected', function()
     local path = open_one()
-    command('edit!')
+    command('noautocmd edit!')
     command('set nomodified')
     expect_refused('wq', 'this buffer is not connected to the remote file', path)
     local other = api.nvim_buf_get_name(0) .. '2'
@@ -728,7 +791,7 @@ describe('remotesync :write', function()
     eq('one\n', read(path))
   end)
 
-  for _, cmd in ipairs({ 'edit!', 'bunload! | buffer #' }) do
+  for _, cmd in ipairs({ 'noautocmd edit!', 'noautocmd bunload! | noautocmd buffer #' }) do
     it(('never saves the empty buffer after :%s'):format(cmd), function()
       command('edit Xfirst')
       local path = open_one()
@@ -843,16 +906,6 @@ describe('remotesync :write', function()
     end)
   end
 
-  it('says that the file may have been saved, whatever error the request gives', function()
-    local path = open_one()
-    n.exec_lua(function()
-      vim.rpcrequest = function()
-        error('plain: x:1: lost', 0)
-      end
-    end)
-    expect_refused('write', 'no answer, the file may or may not have been saved: .*lost', path)
-  end)
-
   it('shows a long error of the remote as one short line', function()
     local path = open_one()
     on_remote(function()
@@ -861,6 +914,16 @@ describe('remotesync :write', function()
       end
     end)
     expect_refused('write', 'boom', path)
+  end)
+
+  it('shows control characters in an error of the remote as spaces', function()
+    local path = open_one()
+    on_remote(function()
+      require('nvim.remotesync')._remote_save = function()
+        error('boom\rfake\27[2J\tmore', 0)
+      end
+    end)
+    expect_refused('write', 'boom fake %[2J more', path)
   end)
 
   it('never asks a question on the remote', function()

@@ -332,11 +332,22 @@ describe('remotesync typing', function()
 
   it('drops edits without an error if the remote buffer was wiped out', function()
     local path = open_lines({ 'one' })
-    on_remote(function(p)
-      vim.cmd.bwipeout(vim.fn.bufnr(p))
-      -- In a notification an error would only be logged. The first target has the id 1.
-      require('nvim.remotesync')._remote_edit(1, 0, 0, {})
-    end, path)
+    on_remote_buf(path, 'bwipeout!')
+    on_remote(function()
+      -- In a notification an error would only be logged.
+      local edit = require('nvim.remotesync')._remote_edit
+      require('nvim.remotesync')._remote_edit = function(...)
+        _G.result = { pcall(edit, ...) }
+      end
+    end)
+    feed('A two<Esc>')
+    flush()
+    eq(
+      { true },
+      on_remote(function()
+        return _G.result
+      end)
+    )
   end)
 
   it('drops edits if the remote buffer was renamed', function()
@@ -362,9 +373,15 @@ describe('remotesync typing', function()
 
   it('drops an edit which does not fit the remote text, and all later ones', function()
     local path = open_lines({ 'one' })
-    on_remote(function()
-      require('nvim.remotesync')._remote_edit(1, 5, 6, { 'x' })
+    n.exec_lua(function()
+      local notify = vim.rpcnotify
+      vim.rpcnotify = function(chan, method, code, args)
+        args[3], args[4] = 5, 6 -- first, last
+        vim.rpcnotify = notify
+        return notify(chan, method, code, args)
+      end
     end)
+    feed('A x<Esc>')
     feed('A two<Esc>')
     flush()
     eq({ 'one' }, remote_lines(path))
@@ -400,7 +417,7 @@ describe('remotesync typing', function()
     end)
   end)
 
-  for _, cmd in ipairs({ 'bdelete!', 'bwipeout!', 'edit!' }) do
+  for _, cmd in ipairs({ 'bdelete!', 'bwipeout!', 'noautocmd edit!' }) do
     it((':%s closes the connection and leaves the remote buffer as it is'):format(cmd), function()
       local path = open_lines({ 'one' })
       feed('A two<Esc>')
@@ -416,7 +433,7 @@ describe('remotesync typing', function()
 
   it('sends nothing if the buffer gets other text right after an edit', function()
     local path = open_lines({ 'one' })
-    command('call setline(1, "two") | edit! | call setline(1, "other")')
+    command('call setline(1, "two") | noautocmd edit! | call setline(1, "other")')
     expect_closed()
     eq({ 'other' }, n.buf_lines(0))
     eq({ 'one' }, remote_lines(path))

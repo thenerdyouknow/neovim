@@ -81,7 +81,7 @@ describe('remotesync open()', function()
   --- @param path string
   --- @param text string
   local function set_file(path, text)
-    set_answer(('return { id = 1, path = %q, text = %q, modified = false }'):format(path, text))
+    set_answer(('return { id = "x", path = %q, text = %q, modified = false }'):format(path, text))
   end
 
   it('shows a file in the current window', function()
@@ -334,7 +334,7 @@ describe('remotesync open()', function()
     local path = new_file('text\n')
     local buf = open(path)
     expect_error('^it is already open$', path)
-    for _, cmd in ipairs({ 'bdelete! ', 'bwipeout! ' }) do
+    for _, cmd in ipairs({ 'bdelete ', 'bdelete! ', 'bwipeout! ' }) do
       command(cmd .. buf)
       buf = open(path)
       eq({ 'text' }, n.buf_lines(0))
@@ -392,11 +392,24 @@ describe('remotesync open()', function()
     other:close()
   end)
 
-  it('fills only its own buffer if an autocommand opens another remote name', function()
-    command('edit Xfirst | autocmd BufLeave * ++once ++nested split remotesync://other/f')
-    local buf = open(new_file('text\n'))
-    eq({ 'text' }, n.buf_lines(buf))
-    eq({ '' }, n.buf_lines(n.fn.bufnr('remotesync://other/f')))
+  it('fills each buffer with its own file if an autocommand opens another remote name', function()
+    local first, second = new_file('one\n'), new_file('two\n')
+    local other = n.exec_lua(function(a, p)
+      require('nvim.remotesync')
+      return ('remotesync://%s/%s'):format(vim.uri.encode(a, 'rfc2396'), p)
+    end, addr, second)
+    command('edit Xfirst')
+    command('autocmd BufLeave Xfirst ++once ++nested split ' .. n.fn.fnameescape(other))
+    local buf = open(first)
+    eq({ { 'one' }, { 'two' } }, { n.buf_lines(buf), n.buf_lines(n.fn.bufnr(other)) })
+  end)
+
+  it('takes no local buffer number from the answer of the remote', function()
+    set_answer('return { id = "x", path = "/f", text = "text", modified = false, buf = 1 }')
+    command('set eventignore=all')
+    local buf = open('')
+    eq(api.nvim_get_current_buf(), buf)
+    eq({ 'text' }, n.buf_lines(0))
   end)
 
   for name, case in pairs({
@@ -645,10 +658,10 @@ describe('remotesync open()', function()
 
     for name, answer in pairs({
       ['a number'] = '5',
-      ['an id of the wrong type'] = '{ id = "x", path = "/f", text = "", modified = false }',
-      ['a path of the wrong type'] = '{ id = 1, path = {}, text = "", modified = false }',
-      ['a text of the wrong type'] = '{ id = 1, path = "/f", text = { "x" }, modified = false }',
-      ["'modified' of the wrong type"] = '{ id = 1, path = "/f", text = "", modified = "x" }',
+      ['an id of the wrong type'] = '{ id = 1, path = "/f", text = "", modified = false }',
+      ['a path of the wrong type'] = '{ id = "x", path = {}, text = "", modified = false }',
+      ['a text of the wrong type'] = '{ id = "x", path = "/f", text = { "x" }, modified = false }',
+      ["'modified' of the wrong type"] = '{ id = "x", path = "/f", text = "", modified = "x" }',
     }) do
       it('if the remote answers with ' .. name, function()
         set_answer('return ' .. answer)
