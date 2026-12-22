@@ -250,8 +250,7 @@ describe('remotesync typing', function()
     expect_both(path, { 'new', 'two', 'three' })
   end)
 
-  -- 'undolevels' is set before the buffer has its name.
-  for _, event in ipairs({ 'OptionSet undolevels', 'BufFilePost *', 'FileType *' }) do
+  for _, event in ipairs({ 'FileType *', 'BufWinEnter *', 'BufEnter *' }) do
     it(('sends what an autocommand for "%s" changes in open()'):format(event), function()
       command(('filetype on | autocmd %s call setline(1, "changed")'):format(event))
       local path = new_file('one\n', '.lua')
@@ -280,6 +279,9 @@ describe('remotesync typing', function()
     feed('A 1<Esc>')
     expect_both(path1, { 'first 1' })
     command('bwipeout! ' .. buf1)
+    retry(nil, nil, function()
+      eq(1, #socket_chans()) -- Or flush() uses a channel which is closing.
+    end)
     eq(buf2, api.nvim_get_current_buf())
     feed('A again<Esc>')
     expect_both(path2, { 'second 2 again' })

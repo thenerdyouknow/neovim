@@ -194,23 +194,81 @@ describe('remotesync open()', function()
     eq(false, api.nvim_get_option_value('modifiable', {}))
   end)
 
-  it('never leaves a named buffer without its text if a local autocommand fails', function()
-    command('autocmd BufFilePost * throw "boom"')
-    matches('boom', t.pcall_err(open, new_file('text\n')))
-    eq({ 'text' }, n.buf_lines(0))
+  for _, event in ipairs({ 'FileType', 'BufWinEnter', 'BufEnter' }) do
+    it(
+      ('opens the file and shows the error if a local autocommand for %s fails'):format(event),
+      function()
+        command(('filetype on | autocmd %s * ++once throw "boom"'):format(event))
+        local path = new_file('text\n', '.lua')
+        local buf = open(path)
+        matches('boom', n.exec_capture('messages'))
+        eq(buf, api.nvim_get_current_buf())
+        eq({ 'text' }, n.buf_lines(0))
+        eq(1, #socket_chans())
+        feed('A!<Esc>')
+        command('write')
+        eq('text!\n', (t.read_file(path)))
+      end
+    )
+  end
+
+  it('treats other buffers as :edit does', function()
+    local first = api.nvim_get_current_buf()
+    local buf = open(new_file('text\n'))
+    eq(first, buf) -- An empty buffer without a name is used again.
+    open(new_file('other\n'))
+    eq(buf, n.fn.bufnr('#'))
+    eq(2, #api.nvim_list_bufs())
   end)
 
-  it('closes the connection if a local autocommand fails, and warns at the next edit', function()
-    command('autocmd BufFilePost * throw "boom"')
-    matches('boom', t.pcall_err(open, new_file('text\n')))
-    retry(nil, nil, function()
-      eq({}, socket_chans())
-    end)
-    feed('Amore<Esc>') -- The user learns that this is not sent.
-    retry(nil, nil, function()
-      eq('remotesync: edits are no longer sent to the remote', n.exec_capture('messages'))
-    end)
+  it('works if an autocommand moves the new buffer to another window', function()
+    command('edit Xmain')
+    local main = api.nvim_get_current_win()
+    command('topleft vnew | set buftype=nofile | call setline(1, "tree")')
+    local side = { api.nvim_get_current_win(), api.nvim_get_current_buf() }
+    n.exec_lua(function(main_win, side_win, side_buf) -- As file explorers do.
+      vim.api.nvim_create_autocmd('BufWinEnter', {
+        nested = true,
+        callback = function()
+          local buf = vim.api.nvim_win_get_buf(side_win)
+          if buf ~= side_buf then
+            vim.api.nvim_win_set_buf(side_win, side_buf)
+            vim.api.nvim_win_set_buf(main_win, buf)
+            vim.api.nvim_set_current_win(main_win)
+          end
+        end,
+      })
+    end, main, unpack(side))
+    local path = new_file('text\n')
+    local buf = open(path)
+    eq(buf, api.nvim_win_get_buf(main))
+    eq({ 'text' }, n.buf_lines(buf))
+    eq({ side[2], { 'tree' } }, { api.nvim_win_get_buf(side[1]), n.buf_lines(side[2]) })
+    api.nvim_set_current_win(main)
+    feed('A!<Esc>')
+    command('write')
+    eq('text!\n', (t.read_file(path)))
   end)
+
+  for name, text in pairs({
+    ['a file'] = 'one\ntwo\n',
+    ['an empty file'] = '',
+    ['a missing file'] = false,
+  }) do
+    it(('opens %s if a FileType autocommand fails on the remote'):format(name), function()
+      remote:request('nvim_command', 'filetype on | autocmd FileType lua throw "boom"')
+      local path = t.tmpname(false) .. '.lua'
+      os.remove(path) -- With "--repeat" the names repeat.
+      if text then
+        t.write_file(path, text, true)
+      end
+      open(path)
+      eq(text or '', table.concat(n.buf_lines(0), '\n') .. (text and text ~= '' and '\n' or ''))
+      feed('ccmine<Esc>')
+      command('write')
+      eq('mine', (t.read_file(path)):match('^%w+'))
+    end)
+  end
 
   it('takes special characters in a path literally', function()
     local path = new_file('text\n', ' %[1] {a,b} $HOME ~ # 日本')
@@ -265,8 +323,9 @@ describe('remotesync open()', function()
       local mine = api.nvim_get_current_buf()
       local before = n.buf_lines(mine)
       command(('autocmd BufEnter * buffer %d'):format(mine))
-      matches('an autocommand switched to another buffer$', t.pcall_err(open, new_file('text\n')))
-      eq(before, n.buf_lines(mine))
+      local buf = open(new_file('text\n'))
+      eq({ before, { 'text' } }, { n.buf_lines(mine), n.buf_lines(buf) })
+      eq(mine, api.nvim_get_current_buf())
     end)
   end
 
@@ -289,8 +348,29 @@ describe('remotesync open()', function()
     expect_error('^it is already open$', link)
   end)
 
+  for name, link in pairs({ ['symbolic'] = 'fs_symlink', ['hard'] = 'fs_link' }) do
+    it(
+      ('opens a file which the remote has open under the name of a %s link'):format(name),
+      function()
+        t.skip(t.is_os('win'), 'N/A: creating symbolic links needs privileges')
+        local path, other = new_file('one\n'), t.tmpname(false)
+        assert(vim.uv[link](path, other))
+        on_remote(function(p)
+          vim.cmd.edit(p)
+          vim.cmd.enew()
+        end, other)
+        t.write_file(path, 'two\n', true) -- So it is also loaded again.
+        open(path)
+        eq({ 'two' }, n.buf_lines(0))
+        feed('A!<Esc>')
+        command('write')
+        eq('two!\n', (t.read_file(path)))
+      end
+    )
+  end
+
   it('opens a file which has a swap file, without a question on the remote', function()
-    local path = new_file('text\n')
+    local path = new_file('\233\n') -- Latin1: an error while reading it is not ignored.
     local swapdir = t.tmpname(false)
     n.mkdir_p(swapdir)
     local enable_swapfile = ('set swapfile directory=%s//'):format(swapdir)
@@ -306,9 +386,32 @@ describe('remotesync open()', function()
     end
     local before = on_remote(shortmess)
     open(path)
-    eq({ 'text' }, n.buf_lines(0))
+    eq({ 'é' }, n.buf_lines(0))
     eq(before, on_remote(shortmess))
     other:close()
+  end)
+
+  it(
+    'fails as :edit does if the current buffer has unsaved changes and cannot be hidden',
+    function()
+      command('set nohidden | call setline(1, "mine")')
+      local path = new_file('text\n')
+      matches('E37: No write since last change', t.pcall_err(open, path))
+      eq({ 'mine' }, n.buf_lines(0))
+      retry(nil, nil, function()
+        eq({}, socket_chans())
+      end)
+      command('set hidden')
+      open(path)
+      eq({ 'text' }, n.buf_lines(0))
+    end
+  )
+
+  it('fills only its own buffer if an autocommand opens another remote name', function()
+    command('edit Xfirst | autocmd BufLeave * ++once ++nested split remotesync://other/f')
+    local buf = open(new_file('text\n'))
+    eq({ 'text' }, n.buf_lines(buf))
+    eq({ '' }, n.buf_lines(n.fn.bufnr('remotesync://other/f')))
   end)
 
   describe('fails, and changes nothing,', function()
@@ -404,6 +507,9 @@ describe('remotesync open()', function()
       end, path)
       open(path)
       command('bwipeout')
+      retry(nil, nil, function()
+        eq({}, socket_chans()) -- Or expect_error() compares with a channel which is closing.
+      end)
       on_remote(function(p)
         vim.cmd.bunload(vim.fn.bufnr(p))
         vim.cmd('autocmd BufReadPost * call setline(1, "half done") | throw "boom"')
@@ -415,6 +521,20 @@ describe('remotesync open()', function()
       end, path)
       eq(1, listed) -- The remote keeps it in its buffer list.
     end)
+
+    for _, cmd in ipairs({ 'bunload!', 'bdelete!', 'bwipeout!', 'file Xother' }) do
+      it(('if an autocommand on the remote runs :%s after reading'):format(cmd), function()
+        local path = new_file('one\n')
+        on_remote(function(p, c)
+          vim.cmd.edit(p)
+          vim.cmd.new() -- Nvim refuses to unload the only buffer.
+          vim.cmd('autocmd BufReadPost * ' .. c)
+        end, path, cmd)
+        t.write_file(path, 'two\n', true)
+        expect_error('^an autocommand on the remote closed or renamed the buffer$', path)
+        eq('two\n', (t.read_file(path)))
+      end)
+    end
 
     for name, answer in pairs({
       ['a number'] = '5',

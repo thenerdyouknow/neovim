@@ -84,7 +84,7 @@ describe('remotesync :write', function()
     eq(true, is_modified())
   end
 
-  local changed = 'something else changed it on the remote %(add ! to overwrite%)'
+  local changed = 'something else changed it on the remote %(use :w! to overwrite%)'
   local not_saved = 'the remote buffer still has unsaved changes '
     .. '%(is a character not in its encoding%?%)'
   local closed = 'the remote buffer was closed or has another name'
@@ -326,7 +326,7 @@ describe('remotesync :write', function()
       local path = open_one()
       assert(vim.uv.fs_chmod(path, tonumber('444', 8)))
       feed('ccmine<Esc>')
-      expect_refused('write', 'the file is read%-only %(add ! to override%)', path)
+      expect_refused('write', 'the file is read%-only %(use :w! to override%)', path)
       eq('one\n', read(path))
       assert(vim.uv.fs_chmod(path, tonumber('644', 8)))
       command('write')
@@ -336,7 +336,7 @@ describe('remotesync :write', function()
     it("if 'readonly' is set on the remote", function()
       local path = open_one()
       on_remote_buf(path, 'set readonly')
-      expect_refused('write', 'the file is read%-only %(add ! to override%)', path)
+      expect_refused('write', 'the file is read%-only %(use :w! to override%)', path)
       command('write!')
       expect_saved(path, 'one\n')
     end)
@@ -512,6 +512,30 @@ describe('remotesync :write', function()
         expect_saved(path, 'mine\n')
       end)
     end
+
+    it(
+      'which renames the buffer after reading, does not let :write! overwrite that file',
+      function()
+        local path = open_one()
+        local other = new_file('other\n')
+        on_remote_buf(path, 'bunload! | autocmd BufReadPost * ++once file ' .. other)
+        feed('ccmine<Esc>')
+        expect_refused('write!', 'an autocommand on the remote closed or renamed the buffer', path)
+        eq({ 'one\n', 'other\n' }, { read(path), read(other) })
+        command('write!')
+        expect_saved(path, 'mine\n')
+      end
+    )
+
+    it('which closes the buffer after reading, makes :write! fail and keeps both texts', function()
+      local path = open_one()
+      on_remote_buf(path, 'split | autocmd BufReadPost * ++once bunload!')
+      t.write_file(path, 'other\n', true) -- So "!" loads it again.
+      expect_refused('write!', 'an autocommand on the remote closed or renamed the buffer', path)
+      eq('other\n', read(path))
+      command('write!')
+      expect_saved(path, 'one\n')
+    end)
 
     it('which loads the buffer again after writing, can be followed by more edits', function()
       local path = open_one()
@@ -712,6 +736,17 @@ describe('remotesync :write', function()
       eq(true, is_modified())
     end)
   end
+
+  it(':wqall! does not exit if the remote refuses, and keeps the text of all files', function()
+    local copy = new_file('local\n')
+    command('edit ' .. n.fn.fnameescape(copy))
+    feed('A changed<Esc>')
+    local path = open_one()
+    on_remote_buf(path, 'call setline(1, "remote") | write')
+    feed('ccmine<Esc>')
+    expect_refused('wqall!', changed, path)
+    eq({ 'local changed\n', 'remote\n' }, { read(copy), read(path) })
+  end)
 
   it(':wq does not exit if saving fails, also without local changes', function()
     local path = open_one()
