@@ -320,8 +320,8 @@ local function set_text(buf, lines)
   end)
 end
 
---- What open() has fetched, for the |BufReadCmd| of its |:edit|. So a failure there changes
---- nothing.
+--- A file which open() has fetched, for the |BufReadCmd| of its |:edit|. open() fetches first, so
+--- that a failed request changes nothing.
 ---
 --- @type table<string, nvim.remotesync.Fetched>
 local opening = {} -- The index is the buffer name.
@@ -657,7 +657,7 @@ function M._remote_save(id, chan, path, lines, force)
   local target = targets[id]
   -- A replaced connection can still deliver an old save. Channel numbers only grow.
   if target and chan < target.chan then
-    error('a newer connection has saved', 0)
+    error('this connection was replaced', 0)
   end
   local is_current = target
     and is_buf_unchanged(target)
@@ -669,12 +669,11 @@ function M._remote_save(id, chan, path, lines, force)
       error(reason .. ' (use :w! to overwrite)', 0)
     end
     local buf = load(target and target.name or path) -- It may have been closed.
-    target = target or { name = api.nvim_buf_get_name(buf) }
-    target.buf = buf
+    -- A new one: the path may have become a link, and the buffer may have been loaded anew.
+    target = { buf = buf, name = api.nvim_buf_get_name(buf), chan = chan }
+    targets[id] = target
     -- If this save fails, the next one needs "!" again, also after opening or reading anew.
     hashes[buf] = ''
-    target.tick = nil -- It may be a new buffer, whose 'changedtick' says nothing yet.
-    targets[id] = target
   end
   target.chan = chan
 

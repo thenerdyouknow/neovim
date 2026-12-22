@@ -7,14 +7,15 @@ local M = {}
 local remote --- @type test.Session
 local addr --- @type string
 
+-- On Windows new files would get "\r\n".
+local unix = 'set fileformats=unix,dos'
+
 --- Starts the local Nvim, and a second one as the remote. The test must close the remote. The other
 --- functions use the remote started last.
 ---
 --- @return test.Session remote
 --- @return string addr
 function M.start()
-  -- On Windows new files would get "\r\n".
-  local unix = 'set fileformats=unix,dos'
   n.clear({ args = { '--cmd', unix } })
   addr = n.new_pipename()
   remote = n.new_session(true, { args = { '--cmd', unix, '--listen', addr } })
@@ -27,7 +28,7 @@ end
 --- @return test.Session remote
 function M.restart()
   remote:close()
-  local args = { '--cmd', 'set fileformats=unix,dos', '--listen', addr }
+  local args = { '--cmd', unix, '--listen', addr }
   remote = n.new_session(true, { args = args })
   t.eq(true, (remote:request('nvim_eval', '1')))
   return remote
