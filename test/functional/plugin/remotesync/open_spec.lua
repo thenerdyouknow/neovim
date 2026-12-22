@@ -45,13 +45,22 @@ describe('remotesync open()', function()
     end, addr, path)
   end
 
-  --- Gets what a failed open() must leave as it was, once its connection is closed.
-  local function state()
-    retry(nil, nil, function()
-      for _, chan in ipairs(api.nvim_list_chans()) do
-        neq('socket', chan.stream)
+  --- Gets open socket channel IDs.
+  ---
+  --- @return integer[]
+  local function socket_chans()
+    local ids = {} --- @type integer[]
+    for _, chan in ipairs(api.nvim_list_chans()) do
+      if chan.stream == 'socket' then
+        table.insert(ids, chan.id)
       end
-    end)
+    end
+    table.sort(ids)
+    return ids
+  end
+
+  --- Gets what a failed open() must leave as it was.
+  local function state()
     return n.exec_lua(function()
       return {
         bufs = vim.api.nvim_list_bufs(),
@@ -72,6 +81,7 @@ describe('remotesync open()', function()
   local function expect_error(pattern, path, other_addr)
     local server = other_addr or addr
     local before = state()
+    local before_chans = socket_chans()
     local ok, err = n.exec_lua(function(a, p)
       return pcall(require('nvim.remotesync').open, a, p)
     end, server, path)
@@ -79,6 +89,9 @@ describe('remotesync open()', function()
     local prefix = ('cannot open %s on %s: '):format(path, server)
     eq(prefix, err:sub(1, #prefix))
     matches(pattern, err:sub(#prefix + 1))
+    retry(nil, nil, function()
+      eq(before_chans, socket_chans())
+    end)
     eq(before, state())
   end
 
@@ -112,6 +125,7 @@ describe('remotesync open()', function()
     eq(true, api.nvim_get_option_value('buflisted', { buf = buf }))
     eq(false, api.nvim_get_option_value('swapfile', { buf = buf }))
     eq(false, api.nvim_get_option_value('modified', { buf = buf }))
+    eq(1, #socket_chans())
 
     local after = state()
     eq({ before.layout, before.win }, { after.layout, after.win })
@@ -167,7 +181,7 @@ describe('remotesync open()', function()
 
   it('keeps the exact path in the buffer name', function()
     for _, path in ipairs({ '/f', 'C:/dir/f', '/C:/f', '//f', '/a%2fb c#d?e' }) do
-      set_answer(('return { path = %q, text = "", modified = false }'):format(path))
+      set_answer(('return { id = 1, path = %q, text = "", modified = false }'):format(path))
       open('')
       eq({ addr, path }, { name_parts() })
     end
@@ -208,7 +222,9 @@ describe('remotesync open()', function()
   }) do
     it("detects 'filetype' from " .. name, function()
       command('filetype plugin on')
-      set_answer(('return { path = %q, text = %q, modified = false }'):format(case[1], case[2]))
+      set_answer(
+        ('return { id = 1, path = %q, text = %q, modified = false }'):format(case[1], case[2])
+      )
       open('')
       eq(case[3], api.nvim_get_option_value('filetype', {}))
     end)
@@ -327,8 +343,9 @@ describe('remotesync open()', function()
     end)
 
     it('while text is locked', function()
-      set_answer('return { path = "/f", text = "", modified = false }')
+      set_answer('return { id = 1, path = "/f", text = "", modified = false }')
       local before = state()
+      local before_chans = socket_chans()
       n.exec_lua(function(a)
         vim.keymap.set('n', 'x', function()
           _G.result = { pcall(require('nvim.remotesync').open, a, '/f') }
@@ -339,12 +356,15 @@ describe('remotesync open()', function()
       local ok, err = unpack(n.exec_lua('return _G.result'))
       eq(false, ok)
       matches(': E565: Not allowed to change text or change window$', err)
+      retry(nil, nil, function()
+        eq(before_chans, socket_chans())
+      end)
       eq(before, state())
     end)
 
     for name, path in pairs({ ['a backtick'] = '/a`b', ['a newline'] = '/a\nb' }) do
       it('if the remote path contains ' .. name, function()
-        set_answer(('return { path = %q, text = "", modified = false }'):format(path))
+        set_answer(('return { id = 1, path = %q, text = "", modified = false }'):format(path))
         expect_error('^not a valid path$', path)
       end)
     end
@@ -395,9 +415,10 @@ describe('remotesync open()', function()
 
     for name, answer in pairs({
       ['a number'] = '5',
-      ['a path of the wrong type'] = '{ path = {}, text = "", modified = false }',
-      ['a text of the wrong type'] = '{ path = "/f", text = { "x" }, modified = false }',
-      ["'modified' of the wrong type"] = '{ path = "/f", text = "", modified = "x" }',
+      ['an id of the wrong type'] = '{ id = "x", path = "/f", text = "", modified = false }',
+      ['a path of the wrong type'] = '{ id = 1, path = {}, text = "", modified = false }',
+      ['a text of the wrong type'] = '{ id = 1, path = "/f", text = { "x" }, modified = false }',
+      ["'modified' of the wrong type"] = '{ id = 1, path = "/f", text = "", modified = "x" }',
     }) do
       it('if the remote answers with ' .. name, function()
         set_answer('return ' .. answer)
@@ -413,12 +434,28 @@ describe('remotesync open()', function()
     end)
   end)
 
+  it('fails and closes the connection if an autocommand unloads the new buffer', function()
+    command('edit Xother')
+    local path = new_file('text\n')
+    command('autocmd BufFilePost * bunload!')
+    local ok, err = n.exec_lua(function(a, p)
+      return pcall(require('nvim.remotesync').open, a, p)
+    end, addr, path)
+    eq(false, ok)
+    local prefix = ('cannot open %s on %s: '):format(path, addr)
+    eq(prefix, err:sub(1, #prefix))
+    matches('^buffer was unloaded$', err:sub(#prefix + 1))
+    retry(nil, nil, function()
+      eq({}, socket_chans())
+    end)
+  end)
+
   it('rejects API calls from the remote', function()
     set_answer([[
       for _, chan in ipairs(vim.api.nvim_list_chans()) do
         if chan.mode == 'rpc' and chan.stream == 'socket' then
           local _, err = pcall(vim.rpcrequest, chan.id, 'nvim_command', 'let g:pwned = 1')
-          return { path = '/f', text = err, modified = false }
+          return { id = 1, path = '/f', text = err, modified = false }
         end
       end
     ]])

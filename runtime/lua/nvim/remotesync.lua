@@ -12,28 +12,41 @@ local M = {}
 --- Time limit for a request, in milliseconds. Tests shorten it.
 M._timeout = 10000
 
+local open_code = "return require('nvim.remotesync')._remote_open(...)"
+local edit_code = "require('nvim.remotesync')._remote_edit(...)"
+
 --- @class (private) nvim.remotesync.File
+--- @field id integer
 --- @field path string Absolute path on the remote.
 --- @field text string Lines joined by "\n".
 --- @field modified boolean
 
+--- @class (private) nvim.remotesync.Session
+--- @field chan integer
+--- @field id integer
+
+--- @class (private) nvim.remotesync.Target
+--- @field buf integer
+--- @field tick integer
+
+local sessions = {} --- @type table<integer, nvim.remotesync.Session>
+local targets = {} --- @type table<integer, nvim.remotesync.Target>
+local next_id = 0
+
 --- Gets a file from the remote. The answer is not trusted, so it is checked here.
 ---
---- @param addr string
+--- @param chan integer
 --- @param path string
 --- @return nvim.remotesync.File
-local function fetch(addr, path)
-  -- "trust": reject API calls from the remote, which could run any code.
-  local chan = vim.fn.sockconnect('pipe', addr, { rpc = true, trust = false })
-  local code = "return require('nvim.remotesync')._remote_open(...)"
+local function fetch(chan, path)
   local opts = { timeout = M._timeout }
-  local ok, file = pcall(vim.rpcrequest, chan, opts, 'nvim_exec_lua', code, { path })
-  vim.fn.chanclose(chan)
+  local ok, file = pcall(vim.rpcrequest, chan, opts, 'nvim_exec_lua', open_code, { path })
   if not ok then
     error(file, 0)
   end
   if
     type(file) ~= 'table'
+    or type(file.id) ~= 'number'
     or type(file.path) ~= 'string'
     or type(file.text) ~= 'string'
     or type(file.modified) ~= 'boolean'
@@ -82,6 +95,46 @@ local function show(addr, file)
   return buf
 end
 
+--- Sends local edits of `buf` to the remote without waiting, and closes `chan` when unloaded.
+---
+--- @param buf integer
+--- @param chan integer
+--- @param id integer
+local function attach(buf, chan, id)
+  local attached = api.nvim_buf_attach(buf, false, {
+    on_lines = function(_, _, _, first, last, new_last)
+      local session = sessions[buf]
+      if not session then
+        return true
+      end
+      local lines = api.nvim_buf_get_lines(buf, first, new_last, true)
+      local ok = pcall(
+        vim.rpcnotify,
+        session.chan,
+        'nvim_exec_lua',
+        edit_code,
+        { session.id, first, last, lines }
+      )
+      if not ok then
+        sessions[buf] = nil
+        util.notify('remotesync', 'lost connection to the remote', vim.log.levels.WARN)
+        return true
+      end
+    end,
+    on_detach = function()
+      local session = sessions[buf]
+      if session then
+        sessions[buf] = nil
+        vim.fn.chanclose(session.chan)
+      end
+    end,
+  })
+  if not attached then
+    error('buffer was unloaded', 0)
+  end
+  sessions[buf] = { chan = chan, id = id }
+end
+
 --- Opens a file of a remote Nvim in the current window. Like |:edit|, it blocks until the file is
 --- there. Raises an error if that fails, or if the file is already open.
 ---
@@ -89,10 +142,19 @@ end
 --- @param path string File on the remote: absolute, `~`, or relative to the remote's cwd.
 --- @return integer buf
 function M.open(addr, path)
+  local chan --- @type integer?
   local ok, result = pcall(function()
-    return show(addr, fetch(addr, path))
+    -- "trust": reject API calls from the remote, which could run any code.
+    chan = vim.fn.sockconnect('pipe', addr, { rpc = true, trust = false })
+    local file = fetch(chan, path)
+    local buf = show(addr, file)
+    attach(buf, chan, file.id)
+    return buf
   end)
   if not ok then
+    if chan then
+      vim.fn.chanclose(chan)
+    end
     -- Cut first: cmd_errmsg() is slow on long texts.
     local reason = util.cmd_errmsg(result:sub(1, 1000))
     error(('cannot open %s on %s: %s'):format(path, addr, reason), 0)
@@ -125,11 +187,38 @@ function M._remote_open(path)
     api.nvim_buf_delete(buf, { force = true, unload = true })
     error(err, 0)
   end
+  next_id = next_id + 1
+  targets[next_id] = { buf = buf, tick = api.nvim_buf_get_changedtick(buf) }
   return {
+    id = next_id,
     path = api.nvim_buf_get_name(buf),
     text = table.concat(api.nvim_buf_get_lines(buf, 0, -1, true), '\n'),
     modified = vim.bo[buf].modified,
   }
+end
+
+--- Applies one edit from a local Nvim. Runs on the remote.
+---
+--- @param id integer
+--- @param first integer
+--- @param last integer
+--- @param lines string[]
+function M._remote_edit(id, first, last, lines)
+  local target = targets[id]
+  if
+    not target
+    or not api.nvim_buf_is_loaded(target.buf)
+    or api.nvim_buf_get_changedtick(target.buf) ~= target.tick
+  then
+    targets[id] = nil
+    return
+  end
+  local ok = pcall(api.nvim_buf_set_lines, target.buf, first, last, true, lines)
+  if not ok then
+    targets[id] = nil
+    return
+  end
+  target.tick = api.nvim_buf_get_changedtick(target.buf)
 end
 
 return M
