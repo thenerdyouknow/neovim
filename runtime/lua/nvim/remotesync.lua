@@ -21,17 +21,14 @@ local edit_code = "require('nvim.remotesync')._remote_edit(...)"
 --- @field text string Lines joined by "\n".
 --- @field modified boolean
 
---- @class (private) nvim.remotesync.Session
---- @field chan integer
---- @field id integer
-
+--- What the edits of one local buffer apply to. Exists on the remote.
+---
 --- @class (private) nvim.remotesync.Target
 --- @field buf integer
---- @field tick integer
+--- @field tick integer 'changedtick' after the last edit.
 
-local sessions = {} --- @type table<integer, nvim.remotesync.Session>
 local targets = {} --- @type table<integer, nvim.remotesync.Target>
-local next_id = 0
+local last_id = 0
 
 --- Gets a file from the remote. The answer is not trusted, so it is checked here.
 ---
@@ -40,10 +37,7 @@ local next_id = 0
 --- @return nvim.remotesync.File
 local function fetch(chan, path)
   local opts = { timeout = M._timeout }
-  local ok, file = pcall(vim.rpcrequest, chan, opts, 'nvim_exec_lua', open_code, { path })
-  if not ok then
-    error(file, 0)
-  end
+  local file = vim.rpcrequest(chan, opts, 'nvim_exec_lua', open_code, { path })
   if
     type(file) ~= 'table'
     or type(file.id) ~= 'number'
@@ -61,12 +55,33 @@ local function fetch(chan, path)
   return file
 end
 
---- Shows a fetched file in a new buffer, in the current window.
+--- Sends every edit of `buf` to the remote, without waiting. Closes `chan` when `buf` is unloaded.
+---
+--- @param buf integer
+--- @param chan integer
+--- @param id integer
+local function attach(buf, chan, id)
+  api.nvim_buf_attach(buf, false, {
+    on_lines = function(_, _, _, first, last, new_last)
+      local edit = { id, first, last, api.nvim_buf_get_lines(buf, first, new_last, true) }
+      if not pcall(vim.rpcnotify, chan, 'nvim_exec_lua', edit_code, edit) then
+        util.notify('remotesync', 'lost connection to the remote', vim.log.levels.WARN)
+        return true -- Detach, so that this is said only once.
+      end
+    end,
+    on_detach = function()
+      vim.fn.chanclose(chan)
+    end,
+  })
+end
+
+--- Shows a fetched file in a new buffer, in the current window, and starts to send its edits.
 ---
 --- @param addr string
+--- @param chan integer
 --- @param file nvim.remotesync.File
 --- @return integer buf
-local function show(addr, file)
+local function show(addr, chan, file)
   -- The encoded address has no "/", so the first one ends it. The path follows as it is.
   local name = ('remotesync://%s/%s'):format(vim.uri.encode(addr, 'rfc2396'), file.path)
   if vim.fn.bufloaded(name) == 1 then
@@ -86,6 +101,8 @@ local function show(addr, file)
   vim._with({ buf = buf, bo = { undolevels = -1, modifiable = true } }, function()
     api.nvim_buf_set_lines(buf, 0, -1, true, vim.split(file.text, '\n'))
   end)
+  -- From here on, autocommands may change the text.
+  attach(buf, chan, file.id)
   vim.bo[buf].modified = file.modified
   -- Named only once it is filled: if an autocommand fails here, the text is already there.
   api.nvim_buf_set_name(buf, name)
@@ -93,46 +110,6 @@ local function show(addr, file)
     api.nvim_exec_autocmds('BufRead', { group = 'filetypedetect', buf = buf })
   end
   return buf
-end
-
---- Sends local edits of `buf` to the remote without waiting, and closes `chan` when unloaded.
----
---- @param buf integer
---- @param chan integer
---- @param id integer
-local function attach(buf, chan, id)
-  local attached = api.nvim_buf_attach(buf, false, {
-    on_lines = function(_, _, _, first, last, new_last)
-      local session = sessions[buf]
-      if not session then
-        return true
-      end
-      local lines = api.nvim_buf_get_lines(buf, first, new_last, true)
-      local ok = pcall(
-        vim.rpcnotify,
-        session.chan,
-        'nvim_exec_lua',
-        edit_code,
-        { session.id, first, last, lines }
-      )
-      if not ok then
-        sessions[buf] = nil
-        util.notify('remotesync', 'lost connection to the remote', vim.log.levels.WARN)
-        return true
-      end
-    end,
-    on_detach = function()
-      local session = sessions[buf]
-      if session then
-        sessions[buf] = nil
-        vim.fn.chanclose(session.chan)
-      end
-    end,
-  })
-  if not attached then
-    error('buffer was unloaded', 0)
-  end
-  sessions[buf] = { chan = chan, id = id }
 end
 
 --- Opens a file of a remote Nvim in the current window. Like |:edit|, it blocks until the file is
@@ -147,9 +124,7 @@ function M.open(addr, path)
     -- "trust": reject API calls from the remote, which could run any code.
     chan = vim.fn.sockconnect('pipe', addr, { rpc = true, trust = false })
     local file = fetch(chan, path)
-    local buf = show(addr, file)
-    attach(buf, chan, file.id)
-    return buf
+    return show(addr, chan, file)
   end)
   if not ok then
     if chan then
@@ -187,17 +162,18 @@ function M._remote_open(path)
     api.nvim_buf_delete(buf, { force = true, unload = true })
     error(err, 0)
   end
-  next_id = next_id + 1
-  targets[next_id] = { buf = buf, tick = api.nvim_buf_get_changedtick(buf) }
+  last_id = last_id + 1
+  targets[last_id] = { buf = buf, tick = api.nvim_buf_get_changedtick(buf) }
   return {
-    id = next_id,
+    id = last_id,
     path = api.nvim_buf_get_name(buf),
     text = table.concat(api.nvim_buf_get_lines(buf, 0, -1, true), '\n'),
     modified = vim.bo[buf].modified,
   }
 end
 
---- Applies one edit from a local Nvim. Runs on the remote.
+--- Applies one edit from a local Nvim. Later edits build on it, so if it cannot be applied, or
+--- something else changed the text, this and all later ones are dropped. Runs on the remote.
 ---
 --- @param id integer
 --- @param first integer
@@ -206,19 +182,15 @@ end
 function M._remote_edit(id, first, last, lines)
   local target = targets[id]
   if
-    not target
-    or not api.nvim_buf_is_loaded(target.buf)
-    or api.nvim_buf_get_changedtick(target.buf) ~= target.tick
+    target
+    and api.nvim_buf_is_loaded(target.buf)
+    and api.nvim_buf_get_changedtick(target.buf) == target.tick
+    and pcall(api.nvim_buf_set_lines, target.buf, first, last, true, lines)
   then
+    target.tick = api.nvim_buf_get_changedtick(target.buf)
+  else
     targets[id] = nil
-    return
   end
-  local ok = pcall(api.nvim_buf_set_lines, target.buf, first, last, true, lines)
-  if not ok then
-    targets[id] = nil
-    return
-  end
-  target.tick = api.nvim_buf_get_changedtick(target.buf)
 end
 
 return M

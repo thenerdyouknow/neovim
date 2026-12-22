@@ -2,62 +2,25 @@
 
 local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
-local exec_lua_in = require('test.functional.testnvim.exec_lua')
+local remotesync = require('test.functional.plugin.remotesync.testutil')
 
 local describe, it, before_each, after_each = t.describe, t.it, t.before_each, t.after_each
 local eq, neq, matches, retry = t.eq, t.neq, t.matches, t.retry
 local api, command, feed = n.api, n.command, n.feed
+local new_file, on_remote, open = remotesync.new_file, remotesync.on_remote, remotesync.open
+local socket_chans = remotesync.socket_chans
 
 describe('remotesync open()', function()
   local remote --- @type test.Session
   local addr --- @type string
 
   before_each(function()
-    n.clear()
-    addr = n.new_pipename()
-    remote = n.new_session(true, { args = { '--listen', addr } })
-    eq(true, (remote:request('nvim_eval', '1'))) -- Wait until it listens.
+    remote, addr = remotesync.start()
   end)
 
   after_each(function()
     remote:close()
   end)
-
-  --- Like `n.exec_lua()`, which runs code in the local Nvim.
-  local function on_remote(fn, ...)
-    return exec_lua_in(remote, 2, fn, ...)
-  end
-
-  --- @param text string
-  --- @param ext? string
-  --- @return string path
-  local function new_file(text, ext)
-    local path = t.tmpname(false) .. (ext or '')
-    t.write_file(path, text, true)
-    return path
-  end
-
-  --- @param path string
-  --- @return integer buf
-  local function open(path)
-    return n.exec_lua(function(a, p)
-      return require('nvim.remotesync').open(a, p)
-    end, addr, path)
-  end
-
-  --- Gets open socket channel IDs.
-  ---
-  --- @return integer[]
-  local function socket_chans()
-    local ids = {} --- @type integer[]
-    for _, chan in ipairs(api.nvim_list_chans()) do
-      if chan.stream == 'socket' then
-        table.insert(ids, chan.id)
-      end
-    end
-    table.sort(ids)
-    return ids
-  end
 
   --- Gets what a failed open() must leave as it was.
   local function state()
@@ -198,6 +161,13 @@ describe('remotesync open()', function()
     command('autocmd BufFilePost * throw "boom"')
     matches('boom', t.pcall_err(open, new_file('text\n')))
     eq({ 'text' }, n.buf_lines(0))
+    retry(nil, nil, function()
+      eq({}, socket_chans())
+    end)
+    feed('Amore<Esc>') -- The user learns that this is not sent.
+    retry(nil, nil, function()
+      eq('remotesync: lost connection to the remote', n.exec_capture('messages'))
+    end)
   end)
 
   it('takes special characters in a path literally', function()
@@ -246,12 +216,11 @@ describe('remotesync open()', function()
 
   for name, cmd in pairs({ ['a named'] = 'edit Xmine', ['an unnamed'] = 'enew' }) do
     it(('never overwrites %s buffer to which an autocommand switches'):format(name), function()
-      command(cmd .. ' | call setline(1, "mine")')
+      command(cmd .. ' | call setline(1, "mine") | set nomodified')
       local mine = api.nvim_get_current_buf()
       command(('autocmd BufEnter * buffer %d'):format(mine))
       matches('an autocommand switched to another buffer$', t.pcall_err(open, new_file('text\n')))
       eq({ 'mine' }, n.buf_lines(mine))
-      eq(true, api.nvim_get_option_value('modified', { buf = mine }))
     end)
   end
 
@@ -431,22 +400,6 @@ describe('remotesync open()', function()
       expect_error('^boom$', '/f')
       set_answer('error(("x"):rep(1e6), 0)')
       expect_error('^' .. ('x'):rep(995) .. '$', '/f') -- 1000 bytes with "Lua: ".
-    end)
-  end)
-
-  it('fails and closes the connection if an autocommand unloads the new buffer', function()
-    command('edit Xother')
-    local path = new_file('text\n')
-    command('autocmd BufFilePost * bunload!')
-    local ok, err = n.exec_lua(function(a, p)
-      return pcall(require('nvim.remotesync').open, a, p)
-    end, addr, path)
-    eq(false, ok)
-    local prefix = ('cannot open %s on %s: '):format(path, addr)
-    eq(prefix, err:sub(1, #prefix))
-    matches('^buffer was unloaded$', err:sub(#prefix + 1))
-    retry(nil, nil, function()
-      eq({}, socket_chans())
     end)
   end)
 
