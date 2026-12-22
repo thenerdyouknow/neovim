@@ -16,10 +16,10 @@ describe('remotesync open', function()
   end)
 
   after_each(function()
-    -- An error in a callback shows up only here.
-    local errmsg = api.nvim_get_vvar('errmsg')
+    -- An error in a callback shows up only here. Fails if the local Nvim has crashed.
+    local alive, errmsg = pcall(api.nvim_get_vvar, 'errmsg')
     env:stop()
-    eq('', errmsg)
+    eq({ true, '' }, { alive, errmsg })
   end)
 
   --- @param text string
@@ -35,14 +35,29 @@ describe('remotesync open', function()
     return api.nvim_get_option_value(name, {})
   end
 
+  --- Gets what a failed open() must leave as it was.
   local function state()
-    return { bufs = api.nvim_list_bufs(), buf = api.nvim_get_current_buf() }
-  end
-
-  --- @return integer
-  local function remote_chan_count()
-    return env:on_remote(function()
-      return #api.nvim_list_chans()
+    return n.exec_lua(function()
+      local wins = {} --- @type { tab: integer, win: integer, buf: integer }[]
+      for _, win in ipairs(vim.api.nvim_list_wins()) do
+        table.insert(wins, {
+          tab = vim.api.nvim_win_get_tabpage(win),
+          win = win,
+          buf = vim.api.nvim_win_get_buf(win),
+        })
+      end
+      local pipes = 0
+      vim.uv.walk(function(handle)
+        if handle:get_type() == 'pipe' and not handle:is_closing() then
+          pipes = pipes + 1
+        end
+      end)
+      return {
+        bufs = vim.api.nvim_list_bufs(),
+        wins = wins,
+        win = vim.api.nvim_get_current_win(),
+        pipes = pipes,
+      }
     end)
   end
 
@@ -59,7 +74,13 @@ describe('remotesync open', function()
     end, addr or env.addr, path)
   end
 
-  local function calls()
+  --- Waits until the callback was called, and returns the arguments of every call.
+  ---
+  --- @return { err: string?, buf: integer? }[]
+  local function wait_for_calls()
+    retry(nil, nil, function()
+      neq({}, n.exec_lua('return _G.calls'))
+    end)
     return n.exec_lua('return _G.calls')
   end
 
@@ -70,15 +91,11 @@ describe('remotesync open', function()
   --- @param addr? string
   local function expect_error(pattern, path, addr)
     local before = state()
-    local chans = remote_chan_count()
     start_open(path, addr)
-    retry(nil, nil, function()
-      neq({}, calls())
-      eq(chans, remote_chan_count())
-    end)
-    eq(1, #calls())
-    eq(nil, calls()[1].buf)
-    t.matches(pattern, calls()[1].err)
+    local calls = wait_for_calls()
+    eq(1, #calls)
+    eq(nil, calls[1].buf)
+    t.matches(pattern, calls[1].err)
     eq(before, state())
   end
 
@@ -102,30 +119,12 @@ describe('remotesync open', function()
             else
               client:close()
               server:close()
-              _G.fake_closed = true
             end
           end)
         end)
       end, addr, reply)
     end)
     return addr
-  end
-
-  local function expect_fake_closed()
-    retry(nil, nil, function()
-      eq(
-        true,
-        env:on_remote(function()
-          return n.exec_lua('return _G.fake_closed')
-        end)
-      )
-    end)
-  end
-
-  --- @param response any
-  --- @return string
-  local function encode_response(response)
-    return vim.mpack.encode({ 1, 1, vim.NIL, response })
   end
 
   for name, case in pairs({
@@ -136,6 +135,7 @@ describe('remotesync open', function()
       { 'héllo wörld', '日本語 🎉👨‍👩‍👧' },
     },
     ['a NUL byte'] = { 'a\0b\n', { 'a\0b' } },
+    ['text which arrives in many pieces'] = { ('x'):rep(1e6) .. '\n', { ('x'):rep(1e6) } },
   }) do
     it('shows exactly ' .. name, function()
       local path = new_file(case[1])
@@ -144,6 +144,7 @@ describe('remotesync open', function()
       eq(buf, api.nvim_get_current_buf())
       eq('remotesync://' .. path, api.nvim_buf_get_name(0))
       eq('acwrite', option('buftype'))
+      eq(true, option('buflisted'))
       eq(false, option('swapfile'))
       eq(false, option('modified'))
       eq(case[2], env:local_lines())
@@ -181,15 +182,18 @@ describe('remotesync open', function()
     eq({ 'text' }, env:local_lines())
   end)
 
-  it('resolves a relative path on the remote', function()
-    local path = new_file('relative\n')
-    env:on_remote(function()
-      api.nvim_set_current_dir(vim.fs.dirname(path))
+  for name, prefix in pairs({ ['a relative path'] = '', ['`~`'] = '~/' }) do
+    it('resolves ' .. name .. ' on the remote', function()
+      local path = new_file('text\n')
+      env:on_remote(function()
+        api.nvim_set_current_dir(vim.fs.dirname(path))
+        n.fn.setenv('HOME', vim.fs.dirname(path))
+      end)
+      env:open(prefix .. vim.fs.basename(path))
+      eq('remotesync://' .. path, api.nvim_buf_get_name(0))
+      eq({ 'text' }, env:local_lines())
     end)
-    env:open(vim.fs.basename(path))
-    eq('remotesync://' .. path, api.nvim_buf_get_name(0))
-    eq({ 'relative' }, env:local_lines())
-  end)
+  end
 
   it('gives an empty buffer for a missing file, without creating it', function()
     local path = t.tmpname(false)
@@ -224,21 +228,18 @@ describe('remotesync open', function()
     command('split | enew')
     local other_win, other_buf = api.nvim_get_current_win(), api.nvim_get_current_buf()
     env:set_link({ frozen = false })
-    retry(nil, nil, function()
-      eq({ { buf = api.nvim_win_get_buf(win) } }, calls())
-    end)
+    local calls = wait_for_calls()
+    eq({ { buf = api.nvim_win_get_buf(win) } }, calls)
     eq(other_win, api.nvim_get_current_win())
     eq(other_buf, api.nvim_get_current_buf())
   end)
 
   it('calls the callback once and closes the connection', function()
-    local chans = remote_chan_count()
+    local pipes = state().pipes
     start_open(new_file('text\n'))
-    retry(nil, nil, function()
-      neq({}, calls())
-      eq(chans, remote_chan_count())
-    end)
-    eq({ { buf = api.nvim_get_current_buf() } }, calls())
+    local calls = wait_for_calls()
+    eq({ { buf = api.nvim_get_current_buf() } }, calls)
+    eq(pipes, state().pipes)
   end)
 
   it('refuses a file which is open already, but not one which was closed', function()
@@ -256,21 +257,19 @@ describe('remotesync open', function()
     local path = new_file('swapped\n')
     local swapdir = t.tmpname(false)
     n.mkdir_p(swapdir)
-    local function edit_with_swapfile()
-      api.nvim_set_option_value('directory', swapdir .. '//', {})
-      api.nvim_set_option_value('swapfile', true, {})
+    local enable_swapfile = ('set swapfile directory=%s//'):format(swapdir)
+
+    local other = n.new_session(true)
+    local swapfile = env:on(other, function()
+      command(enable_swapfile)
       command('edit ' .. path)
       command('preserve')
       return n.fn.swapname('')
-    end
-
-    local other = n.new_session(true)
-    local swapfile = env:on(other, edit_with_swapfile)
+    end)
     ok(vim.uv.fs_stat(swapfile) ~= nil, 'a swap file', swapfile)
 
     env:on_remote(function()
-      api.nvim_set_option_value('directory', swapdir .. '//', {})
-      api.nvim_set_option_value('swapfile', true, {})
+      command(enable_swapfile)
       -- With a UI, a message about the swap file would wait for a key.
       api.nvim_ui_attach(80, 24, { rgb = true })
     end)
@@ -293,36 +292,15 @@ describe('remotesync open', function()
     end)
 
     it('if the connection is cut before the answer', function()
-      local path = new_file('')
-      env:on_remote(function()
-        n.exec_lua(function()
-          vim.api.nvim_create_autocmd('BufReadPost', {
-            callback = function()
-              _G.loading = true
-              vim.wait(10000, function()
-                return _G.go_on
-              end)
-            end,
-          })
-        end)
-      end)
       local before = state()
-      start_open(path)
+      env:set_link({ frozen = true })
+      start_open(new_file(''))
       retry(nil, nil, function()
-        env:on_remote(function()
-          eq(true, n.exec_lua('return _G.loading'))
-        end)
+        eq(1, env:held())
       end)
-      eq({}, calls())
-
       env:cut_link()
-      retry(nil, nil, function()
-        eq({ { err = 'connection closed' } }, calls())
-      end)
+      eq({ { err = 'connection closed' } }, wait_for_calls())
       eq(before, state())
-      env:on_remote(function()
-        n.exec_lua('_G.go_on = true')
-      end)
     end)
 
     it('if the remote is too old to have this module', function()
@@ -340,14 +318,20 @@ describe('remotesync open', function()
       env:expect_message('^remotesync: connection closed$')
     end)
 
-    it('for a folder', function()
+    it('for a directory', function()
       expect_error(' is not a file$', vim.fs.dirname(new_file('')))
+    end)
+
+    it('for a file which is larger than a message may be', function()
+      local path = new_file(('x'):rep(17 * 1024 * 1024))
+      expect_error('^file too large: the remote sent more than 16 MB$', path)
     end)
 
     it('for a URL, without running commands on the remote', function()
       local marker = t.tmpname(false)
       expect_error(' is not a file$', 'term://touch ' .. marker)
       eq(nil, vim.uv.fs_stat(marker))
+      expect_error(' is not a file$', 'https://neovim.io')
     end)
 
     it('for a path below a file', function()
@@ -361,87 +345,152 @@ describe('remotesync open', function()
       expect_error(' is not readable$', path)
     end)
 
-    it('if an autocommand of the remote fails while loading', function()
+    it('if an autocommand of the remote fails while loading, but not forever', function()
+      local path = new_file('text\n')
       env:on_remote(function()
         command('autocmd BufReadPost * throw "boom"')
       end)
-      expect_error('^BufReadPost Autocommands for "%*": boom$', new_file('text\n'))
-    end)
-
-    it('if the window may not show another buffer', function()
-      command('set winfixbuf')
-      expect_error('^E1513: ', new_file('text\n'))
-    end)
-
-    it('if an autocommand deletes the buffer', function()
-      command('autocmd BufWinEnter remotesync://* bwipeout!')
-      expect_error('^Invalid buffer id', new_file('text\n'))
-    end)
-  end)
-
-  describe('is safe from a hostile remote', function()
-    local function file(changes)
-      local valid = { path = '/f', lines = { 'text' }, filetype = '', modified = false }
-      return { result = vim.tbl_extend('force', valid, changes) }
-    end
-
-    it('(the fake remote works)', function()
-      start_open('/f', start_fake_remote(encode_response(file({}))))
-      retry(nil, nil, function()
-        eq({ { buf = api.nvim_get_current_buf() } }, calls())
+      for _ = 1, 2 do
+        expect_error('^BufReadPost Autocommands for "%*": boom$', path)
+      end
+      env:on_remote(function()
+        command('autocmd! BufReadPost')
       end)
+      env:open(path)
       eq({ 'text' }, env:local_lines())
     end)
 
-    local function expect_rejected(pattern, reply)
-      expect_error(pattern, '/f', start_fake_remote(reply))
-      expect_fake_closed()
+    -- In the local Nvim.
+    local boom = 'autocmd BufWinEnter remotesync://* throw "boom"'
+    for name, case in pairs({
+      ['the window may not show another buffer'] = { 'set winfixbuf', '^E1513: ' },
+      ['new buffers are not modifiable'] = {
+        'set nomodifiable',
+        "^Buffer is not 'modifiable'$",
+      },
+      ['an autocommand deletes the buffer when it is shown'] = {
+        'autocmd BufWinEnter remotesync://* bwipeout!',
+        '^Invalid buffer id',
+      },
+      ["an autocommand deletes the buffer when 'filetype' is set"] = {
+        'autocmd FileType * bwipeout!',
+        '^an autocommand deleted the buffer$',
+      },
+      ['an autocommand fails'] = { 'split\nautocmd BufEnter * throw "boom"', ': boom$' },
+      ["an autocommand sets 'winfixbuf' and another one fails"] = {
+        'split | autocmd BufWinEnter remotesync://* setlocal winfixbuf\n' .. boom,
+        ': boom$',
+      },
+    }) do
+      it('if ' .. name, function()
+        n.exec(case[1])
+        expect_error(case[2], new_file('text\n', '.lua'))
+      end)
     end
+
+    for name, cmd in pairs({
+      ['prevents a new buffer'] = 'autocmd BufNew * throw "boom"',
+      ['closes the window and fails'] = 'split | autocmd BufWinEnter * close | throw "boom"',
+    }) do
+      it('if an autocommand ' .. name, function()
+        n.exec(cmd)
+        start_open(new_file('text\n'))
+        t.matches(': boom$', wait_for_calls()[1].err)
+      end)
+    end
+
+    it('without closing the window if its old buffer is gone', function()
+      command('split | enew | setlocal bufhidden=wipe')
+      command(boom)
+      local wins = api.nvim_list_wins()
+      start_open(new_file('text\n'))
+      t.matches(': boom$', wait_for_calls()[1].err)
+      eq(wins, api.nvim_list_wins())
+      eq('', api.nvim_buf_get_name(0))
+    end)
+
+    for name, case in pairs({
+      ['opened a tab page'] = { 'tabnew', ': boom$' },
+      ['closed the window'] = { 'new | only', '^the window was closed$' },
+    }) do
+      it('without touching other windows if the user has ' .. name, function()
+        command(boom)
+        env:set_link({ frozen = true })
+        start_open(new_file('text\n'))
+        command(case[1])
+        local wins, bufs = state().wins, state().bufs
+        env:set_link({ frozen = false })
+        t.matches(case[2], wait_for_calls()[1].err)
+        eq({ wins, bufs }, { state().wins, state().bufs })
+      end)
+    end
+  end)
+
+  describe('is safe from a hostile remote', function()
+    before_each(function()
+      command('split')
+    end)
+
+    local function file(changes)
+      local valid = { path = '/f', lines = { 'text' }, filetype = '', modified = false }
+      return vim.tbl_extend('force', valid, changes)
+    end
+
+    --- @param ... any
+    --- @return string
+    local function encode(...)
+      return vim.iter({ ... }):map(vim.mpack.encode):join('')
+    end
+
+    local valid_response = encode({ 1, 1, vim.NIL, file({}) })
+    local long_text = ('x'):rep(1000)
 
     for name, case in pairs({
       ['bytes which are not msgpack'] = { '^invalid data from the remote: ', '\193' },
-      ['a message which is not a list'] = { '^malformed message', vim.mpack.encode(5) },
-      ['an invalid filetype'] = { '^E474: ', encode_response(file({ filetype = '../x|quit' })) },
+      ['a message which is not a list'] = { '^malformed message', encode(5) .. valid_response },
+      ['an error which is a string'] = {
+        '^malformed response',
+        encode({ 1, 1, 'boom', vim.NIL }),
+      },
+      ['an error without a text'] = { '^malformed response', encode({ 1, 1, { 0 }, vim.NIL }) },
+      ['a response without a result'] = { '^malformed response', encode({ 1, 1 }) },
+      -- Only the part which is shown may be searched: that is slow for some texts.
+      ['a long error'] = {
+        '^' .. long_text .. '$',
+        encode({ 1, 1, { 0, long_text .. 'Vim(edit): boom' }, vim.NIL }),
+      },
     }) do
       it('which sends ' .. name, function()
-        expect_rejected(unpack(case))
+        expect_error(case[1], '/f', start_fake_remote(case[2]))
       end)
     end
 
-    for name, response in pairs({
-      ['an error which is a string'] = { 1, 1, 'boom', vim.NIL },
-      ['an error without a text'] = { 1, 1, { 0 }, vim.NIL },
-      ['no result'] = { 1, 1 },
-      ['a result of the wrong type'] = { 1, 1, vim.NIL, 5 },
-      ['an error text of the wrong type'] = { 1, 1, vim.NIL, { err = { 'boom' } } },
+    for name, result in pairs({
+      ['of the wrong type'] = 5,
+      ['with a path of the wrong type'] = file({ path = { 'x' } }),
+      ['with a NUL byte in the path'] = file({ path = '/a\0b' }),
+      ['with a filetype of the wrong type'] = file({ filetype = 5 }),
+      ["with 'modified' of the wrong type"] = file({ modified = 'x' }),
+      ['with lines of the wrong type'] = file({ lines = 'x' }),
+      ['with lines which are not a list'] = file({ lines = { 'x', a = 'y' } }),
+      ['without lines'] = file({ lines = {} }),
+      ['with a line of the wrong type'] = file({ lines = { 1 } }),
+      ['with a line break in a line'] = file({ lines = { 'a\nb' } }),
     }) do
-      it('which responds with ' .. name, function()
-        expect_rejected('^malformed response', vim.mpack.encode(response))
+      it('which sends a file ' .. name, function()
+        local addr = start_fake_remote(encode({ 1, 1, vim.NIL, result }))
+        expect_error('^malformed file', '/f', addr)
       end)
     end
 
-    for name, changes in pairs({
-      ['a path of the wrong type'] = { path = { 'x' } },
-      ['a path with a NUL byte'] = { path = '/a\0b' },
-      ['a filetype of the wrong type'] = { filetype = 5 },
-      ["'modified' of the wrong type"] = { modified = 'x' },
-      ['lines of the wrong type'] = { lines = 'x' },
-      ['no lines'] = { lines = {} },
-      ['a line of the wrong type'] = { lines = { 1 } },
-      ['a line with a line break'] = { lines = { 'a\nb' } },
-    }) do
-      it('which sends a file with ' .. name, function()
-        expect_rejected('^malformed file', encode_response(file(changes)))
-      end)
-    end
-
-    it('which sends no file', function()
-      expect_rejected('^malformed file', encode_response({ other = 1 }))
+    it('which sends an invalid filetype', function()
+      command('set nohidden')
+      local result = file({ filetype = '../x|quit', modified = true })
+      expect_error('^E474: ', '/f', start_fake_remote(encode({ 1, 1, vim.NIL, result })))
     end)
 
     it('which never stops sending', function()
-      local addr = start_fake_remote('')
-      start_open('/f', addr)
+      start_open('/f', start_fake_remote(''))
       env:on_remote(function()
         n.exec_lua(function()
           local chunk = vim.mpack.encode({ 2, 'unknown', {} }):rep(10000)
@@ -464,28 +513,43 @@ describe('remotesync open', function()
         n.poke_eventloop()
       end
       eq({ ('x'):rep(100) }, env:local_lines())
-      eq({}, calls())
-      local memory = n.exec_lua('return vim.uv.resident_set_memory()')
-      ok(memory < 200e6, 'less than 200 MB in use', memory)
+      local growth = n.exec_lua(function()
+        local before = vim.uv.resident_set_memory()
+        -- Runs no scheduled callback, so nothing which is read meanwhile can be handled.
+        vim.wait(1000, nil, nil, true)
+        return vim.uv.resident_set_memory() - before
+      end)
+      ok(growth < 10e6, 'less than 10 MB more in use', growth)
+      eq({}, n.exec_lua('return _G.calls'))
     end)
 
-    it('which sends commands', function()
-      local reply = vim
-        .iter({
+    for name, case in pairs({
+      ['sends commands'] = {
+        encode(
           { 0, 1, 'nvim_exec_lua', { 'vim.g.pwned = 1', {} } },
           { 0, 1, 'nvim_command', { 'let g:pwned = 2' } },
           { 2, 'nvim_exec_lua', { 'vim.g.pwned = 3', {} } },
-          { 2, 'nvim_command', { 'let g:pwned = 4' } },
-          { 1, 1, vim.NIL, file({}) },
-        })
-        :map(vim.mpack.encode)
-        :join('')
-      start_open('/f', start_fake_remote(reply))
-      -- The response comes last, so everything before it was handled.
-      retry(nil, nil, function()
-        eq({ { buf = api.nvim_get_current_buf() } }, calls())
+          { 2, 'nvim_command', { 'let g:pwned = 4' } }
+        ),
+        '',
+      },
+      ['answers a request which was not sent'] = {
+        encode({ 1, 2, vim.NIL, file({ lines = { 'wrong' } }) }),
+        '',
+      },
+      ['sends more than one message may have, in several'] = {
+        encode({ 2, ('x'):rep(9 * 1024 * 1024) }):rep(2),
+        '',
+      },
+      ['sends invalid bytes after the answer'] = { '', '\193' },
+    }) do
+      it('which ' .. name .. ', and still opens its file', function()
+        start_open('/f', start_fake_remote(case[1] .. valid_response .. case[2]))
+        local calls = wait_for_calls()
+        eq({ { buf = api.nvim_get_current_buf() } }, calls)
+        eq({ 'text' }, env:local_lines())
+        eq(0, n.fn.exists('g:pwned'))
       end)
-      eq(0, n.fn.exists('g:pwned'))
-    end)
+    end
   end)
 end)
