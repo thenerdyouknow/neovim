@@ -60,4 +60,46 @@ function M.socket_chans(session)
   return ids
 end
 
+--- Gets the text of a remote buffer, or an empty table if it is not loaded.
+---
+--- @param path string
+--- @return string[]
+function M.remote_lines(path)
+  return M.on_remote(function(p)
+    return vim.fn.bufloaded(p) == 1 and vim.api.nvim_buf_get_lines(vim.fn.bufnr(p), 0, -1, true)
+      or {}
+  end, path)
+end
+
+--- Waits until the remote has handled every edit made so far. The local Nvim answers the first
+--- request after the typed keys, and sends what they changed before it handles the next one. The
+--- remote answers a request on the same connection only after those edits.
+---
+--- @param session? test.Session The Nvim which sent them, by default the local one.
+function M.flush(session)
+  session = session or n.get_session()
+  for _, chan in ipairs(M.socket_chans(session)) do
+    t.eq(true, (session:request('nvim_call_function', 'rpcrequest', { chan, 'nvim_eval', '1' })))
+  end
+end
+
+local function is_frozen()
+  local _, mode = remote:request('nvim_get_mode')
+  return mode.blocking
+end
+
+--- Makes the remote wait for the second key of a command. Until then it handles no edits and no
+--- requests from the local Nvim.
+function M.freeze()
+  remote:request('nvim_input', 'r')
+  t.retry(nil, nil, function()
+    t.eq(true, is_frozen())
+  end)
+end
+
+function M.thaw()
+  t.eq(true, is_frozen())
+  remote:request('nvim_input', '<Esc>')
+end
+
 return M
