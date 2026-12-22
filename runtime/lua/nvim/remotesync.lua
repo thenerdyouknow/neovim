@@ -17,7 +17,7 @@ M._timeout = 10000
 --- @field text string Lines joined by "\n".
 --- @field modified boolean
 
---- Gets a file from the remote. The answer is not trusted, so its types are checked here.
+--- Gets a file from the remote. The answer is not trusted, so it is checked here.
 ---
 --- @param addr string
 --- @param path string
@@ -40,6 +40,11 @@ local function fetch(addr, path)
   then
     error('malformed answer from the remote', 0)
   end
+  -- A remote-chosen path becomes a buffer name, which Nvim treats as a file path. Refuse
+  -- characters which are unsafe there.
+  if file.path:find('[%c`]') then
+    error('not a valid path', 0)
+  end
   return file
 end
 
@@ -49,11 +54,6 @@ end
 --- @param file nvim.remotesync.File
 --- @return integer buf
 local function show(addr, file)
-  -- A remote-chosen path becomes a buffer name, which Nvim treats as a file path. Refuse
-  -- characters which are unsafe there.
-  if file.path:find('[%c`]') then
-    error('not a valid path', 0)
-  end
   -- The encoded address has no "/", so the first one ends it. The path follows as it is.
   local name = ('remotesync://%s/%s'):format(vim.uri.encode(addr, 'rfc2396'), file.path)
   if vim.fn.bufloaded(name) == 1 then
@@ -63,7 +63,7 @@ local function show(addr, file)
   vim.cmd.enew()
   local buf = api.nvim_get_current_buf()
   -- Never overwrite a buffer which is not the new one.
-  if api.nvim_buf_get_name(buf) ~= '' or vim.fn.wordcount().bytes > 0 then
+  if api.nvim_buf_get_name(buf) ~= '' or vim.fn.wordcount().bytes > 0 or vim.bo[buf].modified then
     error('an autocommand switched to another buffer', 0)
   end
   vim.bo[buf].buftype = 'acwrite'
@@ -74,7 +74,7 @@ local function show(addr, file)
     api.nvim_buf_set_lines(buf, 0, -1, true, vim.split(file.text, '\n'))
   end)
   vim.bo[buf].modified = file.modified
-  -- After the text: if an autocommand fails here, the named buffer is not left empty.
+  -- Named only once it is filled: if an autocommand fails here, the text is already there.
   api.nvim_buf_set_name(buf, name)
   if vim.fn.exists('#filetypedetect#BufRead') == 1 then
     api.nvim_exec_autocmds('BufRead', { group = 'filetypedetect', buf = buf })

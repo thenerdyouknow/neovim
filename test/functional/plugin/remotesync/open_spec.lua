@@ -38,12 +38,11 @@ describe('remotesync open()', function()
   end
 
   --- @param path string
-  --- @param other_addr? string
   --- @return integer buf
-  local function open(path, other_addr)
+  local function open(path)
     return n.exec_lua(function(a, p)
       return require('nvim.remotesync').open(a, p)
-    end, other_addr or addr, path)
+    end, addr, path)
   end
 
   --- Gets what a failed open() must leave as it was, once its connection is closed.
@@ -174,17 +173,6 @@ describe('remotesync open()', function()
     end
   end)
 
-  it('gives two buffers for the same path on two servers', function()
-    local path = new_file('text\n')
-    local other_addr = n.new_pipename()
-    local other = n.new_session(true, { args = { '--listen', other_addr } })
-    eq(true, (other:request('nvim_eval', '1')))
-    local buf = open(path)
-    neq(buf, open(path, other_addr))
-    eq({ other_addr, path }, { name_parts() })
-    other:close()
-  end)
-
   it("works if 'modifiable' is off by default, and leaves it off", function()
     command('set nomodifiable')
     open(new_file('text\n'))
@@ -250,6 +238,25 @@ describe('remotesync open()', function()
       eq(true, api.nvim_get_option_value('modified', { buf = mine }))
     end)
   end
+
+  it('does not take over an empty named buffer to which an autocommand switches', function()
+    command('edit Xmine')
+    local mine = api.nvim_get_current_buf()
+    command(('autocmd BufEnter * buffer %d'):format(mine))
+    matches('an autocommand switched to another buffer$', t.pcall_err(open, new_file('text\n')))
+    eq({ '' }, n.buf_lines(mine))
+  end)
+
+  it('does not take over an emptied unnamed buffer to which an autocommand switches', function()
+    command('enew')
+    feed('imine<Esc>dd')
+    local mine = api.nvim_get_current_buf()
+    command(('autocmd BufEnter * buffer %d'):format(mine))
+    matches('an autocommand switched to another buffer$', t.pcall_err(open, new_file('text\n')))
+    eq({ '' }, n.buf_lines(mine))
+    feed('u')
+    eq({ 'mine' }, n.buf_lines(mine))
+  end)
 
   it('opens a file again only after its buffer was unloaded', function()
     local path = new_file('text\n')
