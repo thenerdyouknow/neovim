@@ -697,7 +697,7 @@ function M._remote_save(id, chan, path, lines, force)
   end
   -- Also after a failure, unless "!" was needed: what this save changed does not count as a change
   -- by something else.
-  if ok or is_current then
+  if is_current or ok and not vim.bo[buf].modified then
     target.tick = api.nvim_buf_get_changedtick(buf)
     local hash = hash_file(target.name)
     -- A failed save can leave the change of another program in the file. That one must not count as
