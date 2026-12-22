@@ -317,6 +317,33 @@ describe('jobs', function()
     )
   end)
 
+  it('does not crash if process fails to start during vim.wait()', function()
+    skip(is_os('win'), 'N/A for Windows')
+
+    local dir = 'Xtest_not_executable_dir'
+    mkdir(dir)
+    finally(function()
+      rmdir(dir)
+    end)
+    fn.setfperm(dir, 'rw-------')
+
+    -- Repeat, because use-after-free does not always crash.
+    for _ = 1, 20 do
+      local err = exec_lua(function()
+        local err ---@type string?
+        vim.schedule(function()
+          err = select(2, pcall(vim.fn.jobstart, { 'pwd' }, { cwd = dir }))
+        end)
+        vim.wait(1000, function()
+          return err ~= nil
+        end)
+        return err
+      end)
+      matches('^Vim:E903: Process failed to start: permission denied: ', err)
+    end
+    assert_alive()
+  end)
+
   it('error log and exit status 122 on non-executable `cwd`', function()
     skip(is_os('win'), 'N/A for Windows')
 

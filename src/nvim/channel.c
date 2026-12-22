@@ -335,8 +335,9 @@ static void channel_destroy_early(Channel *chan)
     abort();
   }
 
-  // uv will keep a reference to handles until next loop tick, so delay free
-  multiqueue_put(main_loop.events, free_channel_event, chan);
+  // uv will keep a reference to handles until next loop tick, so delay free. Don't put this directly
+  // on `main_loop.events`: if that is being processed now, it would run before the tick.
+  loop_schedule_deferred(&main_loop, event_create(free_channel_event, chan));
 }
 
 static void close_cb(Stream *stream, void *data)
