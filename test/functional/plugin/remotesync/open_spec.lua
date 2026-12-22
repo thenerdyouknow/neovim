@@ -213,7 +213,7 @@ describe('remotesync open()', function()
   end)
 
   it('takes special characters in a path literally', function()
-    local path = new_file('text\n', ' %[1] {a,b} $HOME ~ #')
+    local path = new_file('text\n', ' %[1] {a,b} $HOME ~ # 日本')
     open(path)
     eq({ addr, path }, { name_parts() })
     eq({ 'text' }, n.buf_lines(0))
@@ -356,7 +356,11 @@ describe('remotesync open()', function()
       end)
     end)
 
-    for name, path in pairs({ ['a backtick'] = '/a`b', ['a newline'] = '/a\nb' }) do
+    for name, path in pairs({
+      ['a backtick'] = '/a`b',
+      ['a newline'] = '/a\nb',
+      ['DEL'] = '/a\127b',
+    }) do
       it('if the remote path contains ' .. name, function()
         set_file(path, '')
         expect_error('^not a valid path$', path)

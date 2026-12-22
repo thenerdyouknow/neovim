@@ -87,6 +87,7 @@ describe('remotesync :write', function()
   local changed = 'something else changed it on the remote %(add ! to overwrite%)'
   local not_saved = 'the remote buffer still has unsaved changes '
     .. '%(is a character not in its encoding%?%)'
+  local closed = 'the remote buffer was closed or has another name'
 
   it('saves an edit made just before, and later edits are sent as usual', function()
     local path = open_one()
@@ -137,6 +138,15 @@ describe('remotesync :write', function()
     feed(':wall<CR>')
     screen:expect({ any = '<.*1L, 7B written' })
     eq('n', api.nvim_get_mode().mode)
+  end)
+
+  it('shows the whole message if it just fits, also with wide characters', function()
+    local path = new_file('one\n', '日本')
+    open(path)
+    local message = ('"%s" 1L, 4B written'):format(path)
+    local other_columns = api.nvim_get_option_value('columns', {}) - api.nvim_get_vvar('echospace')
+    command('set columns=' .. n.fn.strwidth(message) + other_columns)
+    eq(message, n.exec_capture('write'))
   end)
 
   it('shows no message after :silent, and only the error after a failure', function()
@@ -298,18 +308,6 @@ describe('remotesync :write', function()
       expect_saved(path, 'mine\n')
     end)
 
-    it('also with "!", if the file became a named pipe', function()
-      t.skip(t.is_os('win'), 'N/A: no named pipes in the file system')
-      local path = open_one()
-      assert(os.remove(path))
-      eq(0, os.execute('mkfifo ' .. path))
-      n.exec_lua(function()
-        require('nvim.remotesync')._timeout = 2000 -- Reading the pipe would block.
-      end)
-      expect_refused('write', 'not a readable file', path)
-      expect_refused('write!', 'not a readable file', path)
-    end)
-
     it('if a missing file was created and cannot be read', function()
       t.skip(t.is_os('win'), 'N/A: file permissions are POSIX-only')
       t.skip(vim.uv.getuid() == 0, 'root ignores file permissions')
@@ -342,6 +340,18 @@ describe('remotesync :write', function()
       command('write!')
       expect_saved(path, 'one\n')
     end)
+  end)
+
+  it('refuses, also with "!", if the file became a named pipe', function()
+    t.skip(t.is_os('win'), 'N/A: no named pipes in the file system')
+    local path = open_one()
+    assert(os.remove(path))
+    eq(0, os.execute('mkfifo ' .. path))
+    n.exec_lua(function()
+      require('nvim.remotesync')._timeout = 2000 -- Reading the pipe would block.
+    end)
+    expect_refused('write', 'not a readable file', path)
+    expect_refused('write!', 'not a readable file', path)
   end)
 
   it('refuses if another local Nvim saved the same file', function()
@@ -485,10 +495,33 @@ describe('remotesync :write', function()
       local other = t.tmpname(false)
       on_remote_buf(path, 'autocmd BufWritePre * ++once file ' .. other)
       feed('ccmine<Esc>')
-      expect_refused('write', 'an autocommand on the remote renamed the buffer', path)
+      expect_refused('write', closed, path)
       eq('one\n', read(path))
       command('write!')
       expect_saved(path, 'mine\n')
+    end)
+
+    for _, cmd in ipairs({ 'bdelete!', 'bunload!' }) do
+      it(('which runs :%s after writing, reports a failure'):format(cmd), function()
+        local path = open_one()
+        on_remote_buf(path, 'split | autocmd BufWritePost * ++once ' .. cmd)
+        feed('ccmine<Esc>')
+        expect_refused('write', closed, path)
+        eq({ 'mine' }, n.buf_lines(0))
+        command('write!')
+        expect_saved(path, 'mine\n')
+      end)
+    end
+
+    it('which loads the buffer again after writing, can be followed by more edits', function()
+      local path = open_one()
+      on_remote_buf(path, 'split | autocmd BufWritePost * let b = bufnr() | bunload! | exe "buf" b')
+      feed('ccmine<Esc>')
+      command('write')
+      expect_saved(path, 'mine\n')
+      feed('A more<Esc>')
+      command('write')
+      expect_saved(path, 'mine more\n')
     end)
 
     it('which replaces writing but does not save, reports a failure', function()
@@ -636,6 +669,17 @@ describe('remotesync :write', function()
     eq('one\n', read(path))
   end)
 
+  it(':wq to a remote name does not quit if the buffer is not connected', function()
+    local path = open_one()
+    command('edit!')
+    command('set nomodified')
+    expect_refused('wq', 'this buffer is not connected to the remote file', path)
+    local other = api.nvim_buf_get_name(0) .. '2'
+    command('enew')
+    expect_refused('wq ' .. n.fn.fnameescape(other), 'this buffer is .*', path .. '2')
+    eq('one\n', read(path))
+  end)
+
   for _, cmd in ipairs({ 'edit!', 'bunload! | buffer #' }) do
     it(('never saves the empty buffer after :%s'):format(cmd), function()
       command('edit Xfirst')
@@ -739,6 +783,16 @@ describe('remotesync :write', function()
       expect_refused('write', 'malformed answer from the remote', path)
     end)
   end
+
+  it('says that the file may have been saved, whatever error the request gives', function()
+    local path = open_one()
+    n.exec_lua(function()
+      vim.rpcrequest = function()
+        error('plain: x:1: lost', 0)
+      end
+    end)
+    expect_refused('write', 'no answer, the file may or may not have been saved: .*lost', path)
+  end)
 
   it('shows a long error of the remote as one short line', function()
     local path = open_one()

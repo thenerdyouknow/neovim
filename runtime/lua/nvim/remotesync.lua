@@ -14,7 +14,8 @@ M._timeout = 10000
 
 local open_code = "return require('nvim.remotesync')._remote_open(...)"
 local edit_code = "require('nvim.remotesync')._remote_edit(...)"
--- "pcall": an error which the remote reports means "not saved", any other one means "unknown".
+-- "pcall": an error which the remote reports has a reason. After any other one it is unknown
+-- whether the file was written.
 local save_code = [[
   local ok, result = pcall(require('nvim.remotesync')._remote_save, ...)
   return ok and result or { err = result }
@@ -51,8 +52,8 @@ local function fetch(chan, path)
     error('malformed answer from the remote', 0)
   end
   -- A remote-chosen path becomes a buffer name, which Nvim treats as a file path. Refuse
-  -- characters which are unsafe there.
-  if file.path:find('[%c`]') then
+  -- characters which are unsafe there. In PUC Lua "%c" would also match parts of other characters.
+  if file.path:find('[%z\1-\31\127`]') then
     error('not a valid path', 0)
   end
   return file
@@ -157,7 +158,8 @@ end
 --- @field text string? The new text, if autocommands on the remote changed it.
 
 --- Asks the remote to save `lines`, and waits for the answer. It is not trusted, so it is checked
---- here. Raises an error if the file was not saved, or if that is unknown.
+--- here. Raises an error if saving failed, also if only an autocommand after writing failed, or if
+--- there was no answer.
 ---
 --- @param link nvim.remotesync.Link
 --- @param lines string[]
@@ -167,7 +169,7 @@ local function request_save(link, lines, force)
   local opts, args = { timeout = M._timeout }, { link.id, lines, force }
   local ok, answer = pcall(vim.rpcrequest, link.chan, opts, 'nvim_exec_lua', save_code, args)
   if not ok then
-    error('no answer, the file may or may not have been saved: ' .. answer, 0)
+    error('no answer, the file may or may not have been saved: ' .. short_reason(answer), 0)
   end
   if type(answer) == 'table' and type(answer.err) == 'string' then
     error(answer.err, 0)
@@ -189,6 +191,9 @@ end
 --- @param force boolean Overwrite changes made by others.
 --- @return integer size Of the file, in bytes.
 local function save(buf, name, force)
+  -- Turned off only after success. So `:wq` does not quit after a failure, and undoing what a
+  -- formatter on the remote changed gives unsaved text, also if there were no local changes.
+  vim.bo[buf].modified = true
   local link = links[buf]
   if not link or link.name ~= name then
     error('this buffer is not connected to the remote file', 0)
@@ -233,9 +238,6 @@ end
 --- @param ev vim.api.keyset.create_autocmd.callback_args
 local function on_write(ev)
   local path = ev.match:gsub('^remotesync://[^/]*/', '')
-  -- Only save() clears this. So `:wq` does not quit after a failure, and undoing what a formatter
-  -- on the remote changed gives unsaved text, also if there were no local changes.
-  vim.bo[ev.buf].modified = true
   local ok, result = pcall(save, ev.buf, ev.match, vim.v.cmdbang == 1)
   if ok then
     show_written(ev.buf, path, result)
@@ -290,7 +292,7 @@ end
 --- message.
 ---
 --- |:write| saves the text to the file on the remote. It fails if something else changed the text
---- or the file there. |:w!| overwrites such changes.
+--- or the file there, or if the file is read-only. |:w!| overrides both.
 ---
 --- @param addr string Absolute socket path of the remote server.
 --- @param path string File on the remote: absolute, `~`, or relative to the remote's cwd.
@@ -331,10 +333,11 @@ local targets = {} --- @type nvim.remotesync.Target[]
 --- on some systems to notice every change.
 local hashes = {} --- @type table<integer, string>
 
---- Raises an error for anything but a readable regular file or a missing one.
+--- Gets the hash of a file. Raises an error for anything but a readable regular file or a missing
+--- one.
 ---
 --- @param name string
---- @return string
+--- @return string hash "missing" if there is no file.
 local function hash_file(name)
   local stat, _, stat_err = vim.uv.fs_stat(name)
   if stat_err == 'ENOENT' then
@@ -370,8 +373,8 @@ local function load(name)
   end
 
   local is_loaded = api.nvim_buf_is_loaded(buf)
-  -- For a file which is not UTF-8 with "\n" after each line, the hashes always differ. Reading it
-  -- again does no harm.
+  -- For a file which is not UTF-8 with "\n" after each line, the hashes always differ. So it is
+  -- read again each time, and another local Nvim which has it open needs "!" to save.
   if not is_loaded or vim.fn.sha256(get_text(buf) .. '\n') ~= hash then
     -- Nobody may be there to answer a question about a swap file ("A"), or to confirm a long
     -- message.
@@ -465,14 +468,16 @@ function M._remote_save(id, lines, force)
   local ok, err = pcall(vim._with, { buf = buf, silent = true }, function()
     vim.cmd.write({ bang = true })
   end)
+  -- Also after a failure, unless "!" was needed: what this save changed does not count as a change
+  -- by something else.
   if ok or is_same then
     target.tick = api.nvim_buf_get_changedtick(buf)
     hashes[buf] = hash_file(target.name)
   end
   if not ok then
     error(err, 0)
-  elseif api.nvim_buf_get_name(buf) ~= target.name then
-    error('an autocommand on the remote renamed the buffer', 0)
+  elseif not is_unchanged(target) then
+    error('the remote buffer was closed or has another name', 0)
   elseif vim.bo[buf].modified then
     error('the remote buffer still has unsaved changes (is a character not in its encoding?)', 0)
   end
