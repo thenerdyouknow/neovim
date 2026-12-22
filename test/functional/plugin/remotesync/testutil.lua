@@ -13,9 +13,11 @@ local addr --- @type string
 --- @return test.Session remote
 --- @return string addr
 function M.start()
-  n.clear()
+  -- On Windows new files would get "\r\n".
+  local unix = 'set fileformats=unix,dos'
+  n.clear({ args = { '--cmd', unix } })
   addr = n.new_pipename()
-  remote = n.new_session(true, { args = { '--listen', addr } })
+  remote = n.new_session(true, { args = { '--cmd', unix, '--listen', addr } })
   t.eq(true, (remote:request('nvim_eval', '1'))) -- Wait until it listens.
   return remote, addr
 end
@@ -23,6 +25,17 @@ end
 --- Runs code in the remote, as `n.exec_lua()` does in the local Nvim.
 function M.on_remote(fn, ...)
   return exec_lua_in(remote, 2, fn, ...)
+end
+
+--- Shows a remote buffer there, and runs a Vim command in it.
+---
+--- @param path string
+--- @param cmd string
+function M.on_remote_buf(path, cmd)
+  M.on_remote(function(p, c)
+    vim.cmd.buffer(vim.fn.bufnr(p))
+    vim.cmd(c)
+  end, path, cmd)
 end
 
 --- @param text string
@@ -68,6 +81,16 @@ function M.remote_lines(path)
   return M.on_remote(function(p)
     return vim.fn.bufloaded(p) == 1 and vim.api.nvim_buf_get_lines(vim.fn.bufnr(p), 0, -1, true)
       or {}
+  end, path)
+end
+
+--- Gets 'changedtick' of a remote buffer.
+---
+--- @param path string
+--- @return integer
+function M.remote_tick(path)
+  return M.on_remote(function(p)
+    return vim.fn.getbufvar(p, 'changedtick')
   end, path)
 end
 

@@ -8,7 +8,7 @@ local describe, it, before_each, after_each = t.describe, t.it, t.before_each, t
 local eq, matches, retry = t.eq, t.matches, t.retry
 local api, command, feed = n.api, n.command, n.feed
 local new_file, on_remote, open = remotesync.new_file, remotesync.on_remote, remotesync.open
-local socket_chans = remotesync.socket_chans
+local remote_tick, socket_chans = remotesync.remote_tick, remotesync.socket_chans
 
 describe('remotesync open()', function()
   local remote --- @type test.Session
@@ -127,24 +127,15 @@ describe('remotesync open()', function()
     eq(true, api.nvim_get_option_value('modified', {}))
   end)
 
-  it('loads a file again on the remote only if its buffer is out of date', function()
+  it('does not load a file again on the remote if its buffer is up to date', function()
     local path = new_file('one\n')
-    local function remote_tick()
-      return on_remote(function(p)
-        return vim.fn.getbufvar(p, 'changedtick')
-      end, path)
-    end
     on_remote(function(p)
       vim.cmd.edit(p)
       vim.cmd.enew()
     end, path)
-    local before = remote_tick()
+    local before = remote_tick(path)
     open(path)
-    eq(before, remote_tick())
-    command('bwipeout')
-    t.write_file(path, 'two\n', true)
-    open(path)
-    eq({ 'two' }, n.buf_lines(0))
+    eq(before, remote_tick(path))
   end)
 
   it('shows the new text of a file which the remote loaded before it changed', function()
@@ -155,6 +146,15 @@ describe('remotesync open()', function()
     t.write_file(path, 'two\n', true)
     open(path)
     eq({ 'two' }, n.buf_lines(0))
+  end)
+
+  it('shows the text of a file which was missing when it was opened before', function()
+    local path = t.tmpname(false)
+    open(path)
+    command('bwipeout')
+    t.write_file(path, 'new\n', true)
+    open(path)
+    eq({ 'new' }, n.buf_lines(0))
   end)
 
   it('lets undo go back to the opened text, and no further', function()

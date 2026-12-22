@@ -9,6 +9,7 @@ local describe, it, before_each, after_each = t.describe, t.it, t.before_each, t
 local eq, matches, ok, retry = t.eq, t.matches, t.ok, t.retry
 local api, command, feed = n.api, n.command, n.feed
 local new_file, on_remote, open = remotesync.new_file, remotesync.on_remote, remotesync.open
+local on_remote_buf, remote_tick = remotesync.on_remote_buf, remotesync.remote_tick
 local remote_lines, socket_chans = remotesync.remote_lines, remotesync.socket_chans
 local flush, freeze, thaw = remotesync.flush, remotesync.freeze, remotesync.thaw
 
@@ -230,16 +231,11 @@ describe('remotesync typing', function()
         end,
       })
     end)
-    local function remote_tick()
-      return on_remote(function(p)
-        return vim.fn.getbufvar(p, 'changedtick')
-      end, path)
-    end
-    local before = remote_tick()
+    local before = remote_tick(path)
     feed(':%s/one/ONE')
     flush()
     eq(true, n.exec_lua('return _G.previewed'))
-    eq(before, remote_tick())
+    eq(before, remote_tick(path))
     feed('<CR>')
     expect_both(path, { 'ONE', 'two' })
   end)
@@ -317,10 +313,7 @@ describe('remotesync typing', function()
       feed('A two<Esc>')
       expect_both(path, { 'one two' })
 
-      on_remote(function(p, c)
-        vim.cmd.buffer(vim.fn.bufnr(p))
-        vim.cmd(c)
-      end, path, cmd)
+      on_remote_buf(path, cmd)
       local before = remote_lines(path)
       feed('A three<Esc>')
       flush()
@@ -346,10 +339,7 @@ describe('remotesync typing', function()
 
   it('drops edits if the remote buffer was renamed', function()
     local path = open_lines({ 'one' })
-    on_remote(function(p)
-      vim.cmd.buffer(vim.fn.bufnr(p))
-      vim.cmd.file('Xother')
-    end, path)
+    on_remote_buf(path, 'file Xother')
     feed('A two<Esc>')
     flush()
     local _, lines = remote:request('nvim_buf_get_lines', 0, 0, -1, true)
@@ -358,11 +348,7 @@ describe('remotesync typing', function()
 
   it('drops all later edits if the remote text changes while an edit is applied', function()
     local path = open_lines({ 'one', 'two' })
-    on_remote(function(p)
-      vim.cmd.buffer(vim.fn.bufnr(p))
-      vim.bo.readonly = true
-      vim.cmd('autocmd FileChangedRO * call append(0, "new")')
-    end, path)
+    on_remote_buf(path, 'set readonly | autocmd FileChangedRO * call append(0, "new")')
     feed('GA 2<Esc>')
     flush()
     local before = remote_lines(path)

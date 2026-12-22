@@ -10,6 +10,7 @@ local describe, it, before_each, after_each = t.describe, t.it, t.before_each, t
 local eq, matches, retry = t.eq, t.matches, t.retry
 local api, command, feed = n.api, n.command, n.feed
 local new_file, on_remote, open = remotesync.new_file, remotesync.on_remote, remotesync.open
+local on_remote_buf = remotesync.on_remote_buf
 local remote_lines, socket_chans = remotesync.remote_lines, remotesync.socket_chans
 local flush, freeze, thaw = remotesync.flush, remotesync.freeze, remotesync.thaw
 
@@ -83,18 +84,9 @@ describe('remotesync :write', function()
     eq(true, is_modified())
   end
 
-  --- Shows the remote buffer there, and runs a Vim command in it.
-  ---
-  --- @param path string
-  --- @param cmd string
-  local function on_remote_buf(path, cmd)
-    on_remote(function(p, c)
-      vim.cmd.buffer(vim.fn.bufnr(p))
-      vim.cmd(c)
-    end, path, cmd)
-  end
-
   local changed = 'something else changed it on the remote %(add ! to overwrite%)'
+  local not_saved = 'the remote buffer still has unsaved changes '
+    .. '%(is a character not in its encoding%?%)'
 
   it('saves an edit made just before, and later edits are sent as usual', function()
     local path = open_one()
@@ -112,7 +104,8 @@ describe('remotesync :write', function()
     command('set columns=300') -- Room for the whole path.
     local copy = new_file('one\n')
     command('edit ' .. n.fn.fnameescape(copy))
-    local message = n.exec_capture('write'):gsub('^".*"', '')
+    -- Extras such as "[unix]" on Windows are left out.
+    local message = n.exec_capture('write'):gsub('^".*"', ''):gsub(' %[unix%]', '')
     eq(' 1L, 4B written', message)
     local path = open_one()
     eq(('"%s"%s'):format(path, message), n.exec_capture('write'))
@@ -130,9 +123,12 @@ describe('remotesync :write', function()
   it('shows the end of a message which is too long, and never waits for a key', function()
     local screen = Screen.new(20, 5)
     command('set shortmess=')
-    open_one()
+    local path = open_one()
     feed(':write<CR>')
     screen:expect({ any = '<.*1L, 4B written' })
+    local last_line = n.fn.join(n.fn.map(n.fn.range(1, 20), 'screenstring(&lines, v:val)'), '')
+    local message = ('"%s" 1L, 4B written'):format(path)
+    eq(('<%s '):format(message:sub(-#last_line + 2)), last_line)
     eq('n', api.nvim_get_mode().mode) -- It is "r" while waiting for <Enter>.
     eq('', n.exec_capture('messages')) -- As for a local file.
     command('call setline(1, "日本")')
@@ -204,6 +200,25 @@ describe('remotesync :write', function()
     feed('A!<Esc>')
     command('write')
     eq('\233!\n', read(path))
+  end)
+
+  it('keeps the line ends of the remote file', function()
+    local path = new_file('one\r\ntwo\r\n')
+    open(path)
+    eq({ 'one', 'two' }, n.buf_lines(0))
+    feed('A!<Esc>')
+    command('write')
+    eq('one!\r\ntwo\r\n', read(path))
+    feed('A!<Esc>')
+    command('write')
+    eq('one!!\r\ntwo\r\n', read(path))
+  end)
+
+  it('fails if a character is not in the encoding of the remote file', function()
+    local path = new_file('\233\n')
+    open(path)
+    feed('A日<Esc>')
+    expect_refused('write', not_saved, path)
   end)
 
   describe('without "!" refuses', function()
@@ -283,6 +298,30 @@ describe('remotesync :write', function()
       expect_saved(path, 'mine\n')
     end)
 
+    it('also with "!", if the file became a named pipe', function()
+      t.skip(t.is_os('win'), 'N/A: no named pipes in the file system')
+      local path = open_one()
+      assert(os.remove(path))
+      eq(0, os.execute('mkfifo ' .. path))
+      n.exec_lua(function()
+        require('nvim.remotesync')._timeout = 2000 -- Reading the pipe would block.
+      end)
+      expect_refused('write', 'not a readable file', path)
+      expect_refused('write!', 'not a readable file', path)
+    end)
+
+    it('if a missing file was created and cannot be read', function()
+      t.skip(t.is_os('win'), 'N/A: file permissions are POSIX-only')
+      t.skip(vim.uv.getuid() == 0, 'root ignores file permissions')
+      local path = t.tmpname(false)
+      open(path)
+      t.write_file(path, 'other\n', true)
+      assert(vim.uv.fs_chmod(path, tonumber('200', 8)))
+      expect_refused('write', 'not a readable file', path)
+      assert(vim.uv.fs_chmod(path, tonumber('600', 8)))
+      eq('other\n', read(path))
+    end)
+
     it('if the file is read-only', function()
       t.skip(t.is_os('win'), 'N/A: file permissions are POSIX-only')
       t.skip(vim.uv.getuid() == 0, 'root ignores file permissions')
@@ -332,15 +371,6 @@ describe('remotesync :write', function()
       expect_saved(path, 'other mine\n')
     end)
 
-    it('works on the new text of a file which was missing', function()
-      local path = t.tmpname(false)
-      open(path)
-      command('bwipeout')
-      t.write_file(path, 'other\n', true)
-      open(path)
-      eq({ 'other' }, n.buf_lines(0))
-    end)
-
     it('refuses if the remote kept unsaved edits', function()
       local path = open_one()
       feed('A mine<Esc>')
@@ -362,9 +392,7 @@ describe('remotesync :write', function()
       it(('which changes the text %s writing, takes the result over'):format(name), function()
         local path = new_file('a\nb\nc\n')
         open(path)
-        on_remote(function(cmd)
-          vim.cmd.autocmd(cmd)
-        end, autocmd)
+        on_remote_buf(path, 'autocmd ' .. autocmd)
         feed('jAx<Esc>')
         command('write')
         expect_saved(path, 'top\na\nby\nc\n')
@@ -374,13 +402,27 @@ describe('remotesync :write', function()
         feed('u')
         eq({ 'a', 'bx', 'c' }, n.buf_lines(0))
         eq(true, is_modified())
-        on_remote(function()
-          vim.cmd('autocmd! BufWritePre,BufWritePost')
-        end)
+        on_remote_buf(path, 'autocmd! BufWritePre,BufWritePost')
         command('write')
         expect_saved(path, 'a\nbx\nc\n')
       end)
     end
+
+    it('which changes the text, lets undo give unsaved text, also without local edits', function()
+      local path = open_one()
+      on_remote_buf(path, 'autocmd BufWritePre * call setline(1, "formatted")')
+      command('write')
+      expect_saved(path, 'formatted\n')
+      feed('u')
+      eq({ 'one' }, n.buf_lines(0))
+      eq(true, is_modified())
+      feed('<C-R>')
+      expect_saved(path, 'formatted\n')
+      feed('u')
+      on_remote_buf(path, 'autocmd! BufWritePre')
+      n.expect_exit(command, 'xit')
+      eq('one\n', read(path))
+    end)
 
     it('which changes another line, keeps the cursor and the marks in place', function()
       local path = new_file('a\nb\nc\n')
@@ -418,8 +460,34 @@ describe('remotesync :write', function()
       on_remote_buf(path, 'autocmd BufWritePost * throw "boom"')
       feed('ccmine<Esc>')
       expect_refused('write', 'BufWritePost Autocommands for ".*": boom', path)
+      eq('mine\n', read(path))
+      -- The file no longer has the opened text, so that is not saved either.
+      feed('u')
+      eq({ 'one' }, n.buf_lines(0))
+      eq(true, is_modified())
+      feed('<C-R>')
+      eq(true, is_modified())
+      command('earlier 1')
+      eq({ 'one' }, n.buf_lines(0))
+      eq(true, is_modified())
       on_remote_buf(path, 'autocmd! BufWritePost')
       command('write')
+      expect_saved(path, 'one\n')
+      feed('<C-R>')
+      eq({ 'mine' }, n.buf_lines(0))
+      eq(true, is_modified())
+      feed('u')
+      expect_saved(path, 'one\n')
+    end)
+
+    it('which renames the buffer, so that another file is written, reports a failure', function()
+      local path = open_one()
+      local other = t.tmpname(false)
+      on_remote_buf(path, 'autocmd BufWritePre * ++once file ' .. other)
+      feed('ccmine<Esc>')
+      expect_refused('write', 'an autocommand on the remote renamed the buffer', path)
+      eq('one\n', read(path))
+      command('write!')
       expect_saved(path, 'mine\n')
     end)
 
@@ -427,7 +495,7 @@ describe('remotesync :write', function()
       local path = open_one()
       on_remote_buf(path, 'autocmd BufWriteCmd * let g:called = 1')
       feed('ccmine<Esc>')
-      expect_refused('write', 'the remote buffer still has unsaved changes', path)
+      expect_refused('write', not_saved, path)
       eq('one\n', read(path))
     end)
   end)
@@ -447,10 +515,10 @@ describe('remotesync :write', function()
   end)
 
   for name, cmd in pairs({
-    ['the file was changed'] = '',
+    ['the file was changed'] = 'call writefile(["other"], expand("%"))',
     ['the remote text was changed'] = 'call setline(1, "remote")',
     -- The new buffer can have the same 'changedtick' as the old one.
-    ['the remote buffer was wiped out'] = 'bwipeout!',
+    ['the remote buffer was wiped out'] = 'call writefile(["other"], expand("%")) | bwipeout!',
   }) do
     it(('still refuses without "!" after a failed :write! if %s'):format(name), function()
       local path = open_one()
@@ -458,14 +526,9 @@ describe('remotesync :write', function()
       flush()
       on_remote_buf(path, 'autocmd BufWritePre * throw "boom"')
       on_remote_buf(path, cmd)
-      if name ~= 'the remote text was changed' then
-        t.write_file(path, 'other\n', true)
-      end
       local text = read(path)
       expect_refused('write!', 'BufWritePre .*: boom', path)
-      on_remote(function()
-        vim.cmd('autocmd! BufWritePre')
-      end)
+      remote:request('nvim_command', 'autocmd! BufWritePre')
       expect_refused('write', changed, path)
       eq(text, read(path))
     end)
@@ -666,11 +729,9 @@ describe('remotesync :write', function()
     ['nothing'] = 'vim.NIL',
     ['a string'] = '"x"',
     ['an empty table'] = '{}',
-    ['no result'] = '{ true }',
-    ['a flag of the wrong type'] = '{ 1, { size = 1 } }',
-    ['no size'] = '{ true, {} }',
-    ['a text of the wrong type'] = '{ true, { size = 1, text = 5 } }',
-    ['an error of the wrong type'] = '{ false, {} }',
+    ['a size of the wrong type'] = '{ size = "1" }',
+    ['a text of the wrong type'] = '{ size = 1, text = 5 }',
+    ['an error of the wrong type'] = '{ err = {} }',
   }) do
     it('reports a failure if the remote answers with ' .. name, function()
       local path = open_one()
