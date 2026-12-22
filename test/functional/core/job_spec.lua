@@ -319,6 +319,7 @@ describe('jobs', function()
 
   it('does not crash if process fails to start during vim.wait()', function()
     skip(is_os('win'), 'N/A for Windows')
+    skip(vim.uv.getuid() == 0, 'root ignores directory permissions')
 
     local dir = 'Xtest_not_executable_dir'
     mkdir(dir)
