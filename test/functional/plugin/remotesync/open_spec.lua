@@ -404,6 +404,14 @@ describe('remotesync open()', function()
     eq({ { 'one' }, { 'two' } }, { n.buf_lines(buf), n.buf_lines(n.fn.bufnr(other)) })
   end)
 
+  it('takes no local buffer number from the answer of the remote', function()
+    set_answer('return { id = "x", path = "/f", text = "text", modified = false, buf = 1 }')
+    command('set eventignore=all')
+    local buf = open('')
+    eq(api.nvim_get_current_buf(), buf)
+    eq({ 'text' }, n.buf_lines(0))
+  end)
+
   for name, case in pairs({
     ['from an autocommand without "nested"'] = { '', 'lua' },
     ['while \'eventignore\' is "all"'] = { '++nested set eventignore=all |', '' },

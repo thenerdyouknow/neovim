@@ -82,6 +82,14 @@ describe('remotesync', function()
     eq(1, #socket_chans())
   end
 
+  --- Checks that the remote cannot call the API over the connection.
+  local function expect_rejected()
+    local request = { socket_chans(remote)[1], 'nvim_command', 'let g:pwned = 1' }
+    local _, err = remote:request('nvim_call_function', 'rpcrequest', request)
+    matches('Rejected API call from untrusted peer', err[2])
+    eq(0, n.fn.exists('g:pwned'))
+  end
+
   --- Runs `cmd`, which reads the file, and returns the messages which it shows.
   local function run(cmd)
     command('messages clear')
@@ -152,6 +160,42 @@ describe('remotesync', function()
       feed('A three<Esc>')
       flush()
       eq({ 'one two more three' }, remote_lines(path))
+    end)
+
+    it('is not disturbed by a read which the old connection delivers late', function()
+      local path = open_one()
+      n.exec_lua(function()
+        local request = vim.rpcrequest
+        vim.rpcrequest = function(_, _, _, code, args)
+          vim.rpcrequest = request
+          _G.held = { code, args }
+          error('timed out', 0)
+        end
+      end)
+      matches('cannot open', run('edit'))
+      cut()
+      command('write')
+      feed('A two<Esc>')
+      flush()
+      remote:request('nvim_exec_lua', unpack(n.exec_lua('return _G.held')))
+      feed('A three<Esc>')
+      flush()
+      eq({ 'one two three' }, remote_lines(path))
+    end)
+
+    it('that cannot connect leaves the buffer modified, also after undo', function()
+      local path = open_one()
+      feed('A two<Esc>')
+      flush()
+      on_remote(function()
+        vim.fn.serverstop(vim.v.servername)
+      end)
+      cut()
+      matches('connection failed', fails('write'))
+      feed('u')
+      eq({ 'one' }, n.buf_lines(0))
+      eq(true, is_modified())
+      eq('one\n', read(path))
     end)
 
     it('is not undone by a save which the old connection delivers late', function()
@@ -257,10 +301,7 @@ describe('remotesync', function()
       open_one()
       cut()
       command('write')
-      local request = { socket_chans(remote)[1], 'nvim_command', 'let g:pwned = 1' }
-      local _, err = remote:request('nvim_call_function', 'rpcrequest', request)
-      matches('Rejected API call from untrusted peer', err[2])
-      eq(0, n.fn.exists('g:pwned'))
+      expect_rejected()
     end)
   end)
 
@@ -299,6 +340,36 @@ describe('remotesync', function()
       eq({ 'one' }, remote_lines(path))
       command('write')
       expect_working(path)
+    end)
+
+    --- Opens a file, types in it, and lets ":edit!" fail on the remote, which cannot read the file.
+    ---
+    --- @return string path
+    local function fail_to_reload()
+      local path = open_one()
+      feed('A mine<Esc>')
+      flush()
+      os.remove(path)
+      n.mkdir_p(path)
+      matches('cannot open .*: not a readable file', run('edit!'))
+      n.rmdir(path)
+      t.write_file(path, 'one\n', true)
+      return path
+    end
+
+    it('with "!" which fails on the remote keeps the text, which :write then saves', function()
+      local path = fail_to_reload()
+      eq({ 'one mine' }, n.buf_lines(0))
+      command('write')
+      expect_working(path)
+    end)
+
+    it('with "!" which fails on the remote leaves no dropped text for others', function()
+      local path = fail_to_reload()
+      command('bwipeout!')
+      open(path)
+      eq({ 'one' }, n.buf_lines(0))
+      eq(false, is_modified())
     end)
 
     it('with "!" is not undone by an edit which arrives late', function()
@@ -388,7 +459,7 @@ describe('remotesync', function()
     end)
 
     for name, case in pairs({
-      ['before the file was opened'] = { 'before', { 'other' } },
+      ['before the file was opened'] = { 'before', { 'other mine' } },
       ['after the edits of the user'] = { 'after', { 'other' } },
     }) do
       it('with "!" keeps changes which somebody else made ' .. name, function()
@@ -409,7 +480,7 @@ describe('remotesync', function()
           change()
         end
         command('edit!')
-        eq(case[1] == 'before' and { 'other mine' } or case[2], n.buf_lines(0))
+        eq(case[2], n.buf_lines(0))
         eq(true, is_modified())
         eq('one\n', read(path))
       end)
@@ -487,9 +558,7 @@ describe('remotesync', function()
       retry(nil, nil, function()
         eq(1, #socket_chans(remote))
       end)
-      local request = { socket_chans(remote)[1], 'nvim_command', 'let g:pwned = 1' }
-      local _, err = remote:request('nvim_call_function', 'rpcrequest', request)
-      matches('Rejected API call from untrusted peer', err[2])
+      expect_rejected()
     end)
 
     it('does nothing by :doautocmd, which empties no buffer', function()
@@ -546,21 +615,6 @@ describe('remotesync', function()
     eq({ 'one' }, n.buf_lines(0))
     eq({ 'one' }, remote_lines(path))
     expect_working(path)
-  end)
-
-  it('keeps the text if reading fails after :bdelete', function()
-    command('edit Xfirst')
-    local path = open_one()
-    command('bdelete')
-    on_remote(function()
-      vim.fn.serverstop(vim.v.servername)
-    end)
-    matches('connection failed', run('buffer #'))
-    eq({ 'one' }, n.buf_lines(0))
-    eq(true, is_modified())
-    feed('u')
-    eq({ 'one' }, n.buf_lines(0))
-    eq('one\n', read(path))
   end)
 
   it('can open() a file again after :bdelete', function()
@@ -634,6 +688,11 @@ describe('remotesync', function()
       end)
     end
 
+    it('fails with a message of one line if the address has control characters', function()
+      local message = run('edit ' .. n.fn.fnameescape('remotesync://%0D%0Ax//x'))
+      matches('^cannot open /x on   x: connection failed[^\r\n]*$', message)
+    end)
+
     it('fails with a reason if nothing listens there, and works once something does', function()
       local path = new_file('one\n')
       local other = n.new_pipename()
@@ -650,13 +709,6 @@ describe('remotesync', function()
       eq({ 'one' }, n.buf_lines(0))
       eq(false, is_modified())
       expect_working(path)
-    end)
-
-    it('rejects API calls from the remote', function()
-      command('edit ' .. n.fn.fnameescape(name_of(new_file('one\n'))))
-      local request = { socket_chans(remote)[1], 'nvim_command', 'let g:pwned = 1' }
-      local _, err = remote:request('nvim_call_function', 'rpcrequest', request)
-      matches('Rejected API call from untrusted peer', err[2])
     end)
   end)
 end)
