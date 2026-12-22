@@ -1,7 +1,8 @@
 --- Edits a file of another ("remote") Nvim in this ("local") one. The module runs on both sides:
---- the local side calls the `_remote_` functions through RPC.
+--- the local side calls the `_remote_` functions through RPC. The remote is not trusted.
 
 local api = vim.api
+local util = require('vim._core.util')
 
 local M = {}
 
@@ -16,7 +17,7 @@ local M = {}
 --- @field filetype string
 --- @field modified boolean
 
---- Closes the connection. Requests which have no response yet fail with `err`.
+--- Closes the connection. Requests without a response fail with `err`.
 ---
 --- @param conn nvim.remotesync.Conn
 --- @param err string
@@ -32,26 +33,33 @@ local function close(conn, err)
   end
 end
 
---- Handles a message of the remote. Only responses to own requests are accepted: nothing else which
---- the remote sends has any effect.
+--- Handles a message of the remote. Only a response to one of our requests has any effect.
 ---
 --- @param conn nvim.remotesync.Conn
 --- @param msg any
 local function receive(conn, msg)
-  if type(msg) ~= 'table' or msg[1] ~= 1 then
-    return
+  if type(msg) ~= 'table' then
+    return close(conn, 'malformed message from the remote')
   end
-  local id, err, response = msg[2], msg[3], msg[4]
-  local on_response = conn.pending[id]
+  local on_response = msg[1] == 1 and conn.pending[msg[2]]
   if not on_response then
     return
   end
-  conn.pending[id] = nil
-  if err ~= vim.NIL then
-    on_response(err[2])
+
+  local rpc_err, response = msg[3], msg[4]
+  local err, result --- @type any, any
+  if rpc_err ~= vim.NIL then
+    err = type(rpc_err) == 'table' and rpc_err[2] or false
+  elseif type(response) == 'table' then
+    err, result = response.err, response.result
   else
-    on_response(response.err, response.result)
+    err = false
   end
+  if err ~= nil and type(err) ~= 'string' then
+    return close(conn, 'malformed response from the remote')
+  end
+  conn.pending[msg[2]] = nil
+  on_response(err and util.cmd_errmsg(err), result)
 end
 
 --- Reads messages of the remote and handles them on the main loop, in order.
@@ -59,41 +67,51 @@ end
 --- @param conn nvim.remotesync.Conn
 local function start_reading(conn)
   local unpacker = vim.mpack.Unpacker() --- @type fun(data: string, pos: integer): any, integer
+  local on_read --- @type fun(read_err: string?, data: string?)
 
-  --- @param err string
-  local function schedule_close(err)
-    vim.schedule(function()
-      close(conn, err)
-    end)
-  end
-
-  conn.pipe:read_start(function(read_err, data)
-    if not data then
-      return schedule_close(read_err or 'connection closed')
+  --- @param msgs any[]
+  --- @param err string? Reason to close the connection after handling `msgs`.
+  local handle = vim.schedule_wrap(function(msgs, err)
+    for _, msg in ipairs(msgs) do
+      receive(conn, msg)
     end
-    local pos = 1
+    if err then
+      close(conn, err)
+    elseif not conn.pipe:is_closing() then
+      conn.pipe:read_start(on_read)
+    end
+  end)
+
+  function on_read(read_err, data)
+    -- Read on only after handling this: a flood must not fill the memory or block the editor.
+    conn.pipe:read_stop()
+    if not data then
+      return handle({}, read_err or 'connection closed')
+    end
+    local msgs, pos = {}, 1
     while pos <= #data do
       local ok, msg, next_pos = pcall(unpacker, data, pos)
       if not ok then
-        conn.pipe:read_stop()
-        return schedule_close('invalid data from the remote: ' .. msg)
+        return handle(msgs, 'invalid data from the remote: ' .. msg)
       end
+      table.insert(msgs, msg) -- Nothing if the message is not complete yet.
       pos = next_pos
-      if msg ~= nil then
-        vim.schedule(function()
-          receive(conn, msg)
-        end)
-      end
     end
-  end)
+    handle(msgs)
+  end
+
+  conn.pipe:read_start(on_read)
 end
 
+--- Connects to the remote and starts reading from it.
+---
 --- @param addr string Socket path of the remote.
 --- @param callback fun(err: string?, conn: nvim.remotesync.Conn?) Called on the main loop.
 local function connect(addr, callback)
   local pipe = assert(vim.uv.new_pipe())
-  pipe:connect(addr, function(err)
-    vim.schedule(function()
+  pipe:connect(
+    addr,
+    vim.schedule_wrap(function(err)
       if err then
         pipe:close()
         return callback(('cannot connect to %s: %s'):format(addr, err))
@@ -102,7 +120,7 @@ local function connect(addr, callback)
       start_reading(conn)
       callback(nil, conn)
     end)
-  end)
+  )
 end
 
 --- Calls a function of this module on the remote. Does not block.
@@ -110,7 +128,7 @@ end
 --- @param conn nvim.remotesync.Conn
 --- @param name string Name of the function. It returns a result, or `nil, errmsg`.
 --- @param args any[]
---- @param on_response fun(err: string?, result: any) Called on the main loop.
+--- @param on_response fun(err: string?, result: any) Called on the main loop. Must check `result`.
 local function request(conn, name, args, on_response)
   local code = [[
     local name, args = ...
@@ -119,58 +137,62 @@ local function request(conn, name, args, on_response)
   ]]
   conn.last_id = conn.last_id + 1
   conn.pending[conn.last_id] = on_response
-  local msg = { 0, conn.last_id, 'nvim_exec_lua', { code, { name, args } } }
-  conn.pipe:write(vim.mpack.encode(msg), function(err)
-    if err then
-      vim.schedule(function()
-        close(conn, err)
-      end)
-    end
-  end)
+  -- If the connection is lost, reading reports it.
+  conn.pipe:write(vim.mpack.encode({ 0, conn.last_id, 'nvim_exec_lua', { code, { name, args } } }))
 end
 
---- @param msg string
---- @param level integer
-local function notify(msg, level)
-  vim.notify('remotesync: ' .. msg, level)
+--- @param value any
+--- @return boolean
+local function is_file(value)
+  return type(value) == 'table'
+    and type(value.path) == 'string'
+    and not value.path:find('%z')
+    and type(value.filetype) == 'string'
+    and type(value.modified) == 'boolean'
+    and vim.islist(value.lines)
+    and #value.lines > 0
+    and vim.iter(value.lines):all(function(line)
+      return type(line) == 'string' and not line:find('\n')
+    end)
 end
 
---- Creates the local buffer of a remote file and shows it in the current window.
+--- Creates the local buffer of a remote file and shows it.
 ---
+--- @param win integer
 --- @param file nvim.remotesync.File
 --- @return integer? buf
 --- @return string? err
-local function show_file(file)
-  local name = 'remotesync://' .. file.path
-  if vim.fn.bufexists(name) == 1 then
-    return nil, ('buffer %s already exists'):format(name)
-  end
-
+local function show_file(win, file)
   local buf = api.nvim_create_buf(true, false)
-  -- Can fail: the current window may not allow another buffer.
-  local shown, show_err = pcall(function()
-    vim.bo[buf].swapfile = false
-    vim.bo[buf].buftype = 'acwrite'
-    api.nvim_buf_set_name(buf, name)
-    -- Undo must not remove the opened text.
-    local undolevels = vim.bo[buf].undolevels
-    vim.bo[buf].undolevels = -1
-    api.nvim_buf_set_lines(buf, 0, -1, true, file.lines)
-    vim.bo[buf].undolevels = undolevels
-    vim.bo[buf].modified = file.modified
-    api.nvim_set_current_buf(buf)
-  end)
-  if not shown then
-    api.nvim_buf_delete(buf, { force = true })
-    return nil, tostring(show_err)
-  end
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].buftype = 'acwrite'
+  -- Undo must not remove the opened text.
+  local undolevels = vim.bo[buf].undolevels
+  vim.bo[buf].undolevels = -1
+  api.nvim_buf_set_lines(buf, 0, -1, true, file.lines)
+  vim.bo[buf].undolevels = undolevels
+  vim.bo[buf].modified = file.modified
 
-  -- Set last: what FileType autocommands set for the window must apply to the one showing `buf`.
-  vim.bo[buf].filetype = file.filetype
-  return buf
+  -- Fails if the file is open already, if the window is gone or may not show another buffer, or if
+  -- the remote sent an invalid 'filetype'.
+  local ok, err = pcall(function()
+    api.nvim_buf_set_name(buf, 'remotesync://' .. file.path)
+    api.nvim_win_set_buf(win, buf)
+    -- After showing the buffer: FileType autocommands may set window options.
+    vim.bo[buf].filetype = file.filetype
+  end)
+  if ok then
+    return buf
+  end
+  -- An autocommand may have deleted it.
+  if api.nvim_buf_is_valid(buf) then
+    api.nvim_buf_delete(buf, { force = true })
+  end
+  return nil, util.cmd_errmsg(err)
 end
 
---- Opens a file of a remote Nvim in the current window. Does not block.
+--- Opens a file of a remote Nvim in the current window. Does not block, and waits for the remote as
+--- long as the connection lasts.
 ---
 --- @param addr string Socket path of the remote server.
 --- @param path string File on the remote: absolute, `~`, or relative to the remote's cwd.
@@ -181,54 +203,29 @@ function M.open(addr, path, callback)
   vim.validate('path', path, 'string')
   vim.validate('callback', callback, 'function', true)
 
-  --- @param err string?
-  --- @param buf integer?
-  local function done(err, buf)
-    if callback then
-      callback(err, buf)
-    elseif err then
-      notify(err, vim.log.levels.ERROR)
+  callback = callback
+    or function(err)
+      if err then
+        util.notify('remotesync', err)
+      end
     end
-  end
+  local win = api.nvim_get_current_win()
 
   connect(addr, function(connect_err, conn)
     if not conn then
-      return done(connect_err)
+      return callback(connect_err)
     end
     request(conn, '_remote_open', { path }, function(err, file)
-      local buf --- @type integer?
-      if not err then
-        buf, err = show_file(file)
-      end
+      close(conn, 'connection closed')
       if err then
-        close(conn, err)
+        return callback(err)
+      elseif not is_file(file) then
+        return callback('malformed file from the remote')
       end
-      done(err, buf)
+      local buf, show_err = show_file(win, file)
+      callback(show_err, buf)
     end)
   end)
-end
-
---- Loads the buffer of a file without ever asking a question, which would hang the remote.
----
---- @param name string Absolute path.
---- @return integer? buf
---- @return string? err
-local function load_buf(name)
-  local buf = vim.fn.bufadd(name)
-  local swap_autocmd = api.nvim_create_autocmd('SwapExists', {
-    callback = function()
-      vim.v.swapchoice = 'e'
-    end,
-  })
-  local ok, err = pcall(vim.fn.bufload, buf)
-  api.nvim_del_autocmd(swap_autocmd)
-  -- E325 is raised even though the question is answered. The text is loaded then.
-  if not ok and not tostring(err):find('E325:') then
-    -- Do not leave a partly loaded buffer: the next open would take its text for the file's.
-    api.nvim_buf_delete(buf, { force = true, unload = true })
-    return nil, tostring(err)
-  end
-  return buf
 end
 
 --- Gets the text and state of a file, loading it if needed. Runs on the remote.
@@ -238,16 +235,29 @@ end
 --- @return string? err
 function M._remote_open(path)
   local name = vim.fn.fnamemodify(path, ':p')
+  if name:find('^%a[%w+.-]*://') then
+    -- Loading a URL can run commands, see `BufReadCmd`.
+    return nil, name .. ' is not a file'
+  end
   -- bufload() gives an empty buffer for an unreadable file, and may block on a special one.
-  local stat = vim.uv.fs_stat(name)
-  if stat and stat.type ~= 'file' then
+  local stat, stat_err, stat_code = vim.uv.fs_stat(name)
+  if not stat and stat_code ~= 'ENOENT' then
+    return nil, stat_err
+  elseif stat and stat.type ~= 'file' then
     return nil, name .. ' is not a file'
   elseif stat and not vim.uv.fs_access(name, 'R') then
     return nil, name .. ' is not readable'
   end
 
-  local buf, err = load_buf(name)
-  if not buf then
+  local buf = vim.fn.bufadd(name)
+  -- "A": no message about an existing swap file. It would wait for a key if the remote has a UI.
+  local context = { go = { shortmess = vim.go.shortmess .. 'A' } }
+  local ok, err = pcall(vim._with, context, function()
+    vim.fn.bufload(buf)
+  end)
+  if not ok then
+    -- An autocommand failed, so the text may not be what it should be. Do not keep it for later.
+    api.nvim_buf_delete(buf, { force = true, unload = true })
     return nil, err
   end
   return {
