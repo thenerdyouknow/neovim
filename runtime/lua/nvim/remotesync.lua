@@ -16,19 +16,10 @@ local open_code = "return require('nvim.remotesync')._remote_open(...)"
 local edit_code = "require('nvim.remotesync')._remote_edit(...)"
 
 --- @class (private) nvim.remotesync.File
---- @field id integer
+--- @field id integer Names the `Target` of the edits.
 --- @field path string Absolute path on the remote.
 --- @field text string Lines joined by "\n".
 --- @field modified boolean
-
---- What the edits of one local buffer apply to. Exists on the remote.
----
---- @class (private) nvim.remotesync.Target
---- @field buf integer
---- @field tick integer 'changedtick' after the last edit.
-
-local targets = {} --- @type table<integer, nvim.remotesync.Target>
-local last_id = 0
 
 --- Gets a file from the remote. The answer is not trusted, so it is checked here.
 ---
@@ -55,17 +46,31 @@ local function fetch(chan, path)
   return file
 end
 
---- Sends every edit of `buf` to the remote, without waiting. Closes `chan` when `buf` is unloaded.
+--- Sends every edit of `buf` to the remote, without waiting. Closes `chan` when `buf` is unloaded,
+--- or edited after it was renamed.
 ---
 --- @param buf integer
+--- @param name string Name of `buf` as long as it is the remote file.
 --- @param chan integer
 --- @param id integer
-local function attach(buf, chan, id)
+local function attach(buf, name, chan, id)
+  local remote_count = api.nvim_buf_line_count(buf)
   api.nvim_buf_attach(buf, false, {
     on_lines = function(_, _, _, first, last, new_last)
+      -- Nvim reports some changes of an empty buffer wrongly: |:append| removes the empty line
+      -- without telling. Then the line counts do not add up, and the whole text is sent.
+      local count = api.nvim_buf_line_count(buf)
+      if remote_count - last + new_last ~= count then
+        first, last, new_last = 0, -1, -1
+      end
+      remote_count = count
+
       local edit = { id, first, last, api.nvim_buf_get_lines(buf, first, new_last, true) }
-      if not pcall(vim.rpcnotify, chan, 'nvim_exec_lua', edit_code, edit) then
-        util.notify('remotesync', 'lost connection to the remote', vim.log.levels.WARN)
+      -- A renamed buffer is another file, and its text must stay here.
+      local is_renamed = api.nvim_buf_get_name(buf) ~= name
+      if is_renamed or not pcall(vim.rpcnotify, chan, 'nvim_exec_lua', edit_code, edit) then
+        vim.fn.chanclose(chan)
+        util.notify('remotesync', 'edits are no longer sent to the remote', vim.log.levels.WARN)
         return true -- Detach, so that this is said only once.
       end
     end,
@@ -100,9 +105,8 @@ local function show(addr, chan, file)
   -- Undo must not remove the opened text, and 'modifiable' may be off by default.
   vim._with({ buf = buf, bo = { undolevels = -1, modifiable = true } }, function()
     api.nvim_buf_set_lines(buf, 0, -1, true, vim.split(file.text, '\n'))
+    attach(buf, name, chan, file.id) -- Before autocommands can change the text.
   end)
-  -- From here on, autocommands may change the text.
-  attach(buf, chan, file.id)
   vim.bo[buf].modified = file.modified
   -- Named only once it is filled: if an autocommand fails here, the text is already there.
   api.nvim_buf_set_name(buf, name)
@@ -114,6 +118,9 @@ end
 
 --- Opens a file of a remote Nvim in the current window. Like |:edit|, it blocks until the file is
 --- there. Raises an error if that fails, or if the file is already open.
+---
+--- Edits are sent to the buffer on the remote as they are made, until the local buffer is unloaded
+--- or renamed. They are not saved to the file.
 ---
 --- @param addr string Absolute socket path of the remote server.
 --- @param path string File on the remote: absolute, `~`, or relative to the remote's cwd.
@@ -136,6 +143,16 @@ function M.open(addr, path)
   end
   return result
 end
+
+--- The remote buffer which one local buffer edits.
+---
+--- @class (private) nvim.remotesync.Target
+--- @field buf integer
+--- @field tick integer 'changedtick' after the last edit.
+
+--- Only used on the remote.
+local targets = {} --- @type table<integer, nvim.remotesync.Target>
+local last_id = 0
 
 --- Gets the text of a file, loading it if needed. Runs on the remote.
 ---
@@ -181,12 +198,10 @@ end
 --- @param lines string[]
 function M._remote_edit(id, first, last, lines)
   local target = targets[id]
-  if
-    target
+  local is_unchanged = target
     and api.nvim_buf_is_loaded(target.buf)
     and api.nvim_buf_get_changedtick(target.buf) == target.tick
-    and pcall(api.nvim_buf_set_lines, target.buf, first, last, true, lines)
-  then
+  if is_unchanged and pcall(api.nvim_buf_set_lines, target.buf, first, last, true, lines) then
     target.tick = api.nvim_buf_get_changedtick(target.buf)
   else
     targets[id] = nil

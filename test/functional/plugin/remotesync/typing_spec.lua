@@ -6,7 +6,7 @@ local exec_lua_in = require('test.functional.testnvim.exec_lua')
 local remotesync = require('test.functional.plugin.remotesync.testutil')
 
 local describe, it, before_each, after_each = t.describe, t.it, t.before_each, t.after_each
-local eq, ok, retry = t.eq, t.ok, t.retry
+local eq, neq, matches, ok, retry = t.eq, t.neq, t.matches, t.ok, t.retry
 local api, command, feed = n.api, n.command, n.feed
 local new_file, on_remote, open = remotesync.new_file, remotesync.on_remote, remotesync.open
 local socket_chans = remotesync.socket_chans
@@ -49,13 +49,10 @@ describe('remotesync typing', function()
   ---
   --- @param session? test.Session The Nvim which sent them, by default the local one.
   local function flush(session)
-    exec_lua_in(session or n.get_session(), 2, function()
-      for _, chan in ipairs(vim.api.nvim_list_chans()) do
-        if chan.stream == 'socket' then
-          vim.rpcrequest(chan.id, 'nvim_eval', '1')
-        end
-      end
-    end)
+    session = session or n.get_session()
+    for _, chan in ipairs(socket_chans(session)) do
+      eq(true, (session:request('nvim_call_function', 'rpcrequest', { chan, 'nvim_eval', '1' })))
+    end
   end
 
   --- @param path string Remote file, open in the current local buffer.
@@ -75,6 +72,17 @@ describe('remotesync typing', function()
         return vim.fn.execute('messages')
       end)
     )
+  end
+
+  --- Checks that the connection was closed with one warning. The remote text is still "one".
+  ---
+  --- @param path string
+  local function expect_stopped(path)
+    retry(nil, nil, function()
+      eq({ {}, {} }, { socket_chans(), socket_chans(remote) })
+    end)
+    eq({ 'one' }, remote_lines(path))
+    eq('remotesync: edits are no longer sent to the remote', n.exec_capture('messages'))
   end
 
   local function is_frozen()
@@ -150,6 +158,41 @@ describe('remotesync typing', function()
     end)
   end
 
+  it('sends only the changed lines', function()
+    local path = open_lines({ 'one', 'two' })
+    feed('Gothree<Esc>')
+    flush()
+    on_remote(function(p)
+      vim.api.nvim_buf_attach(vim.fn.bufnr(p), false, {
+        on_lines = function(_, _, _, first, last, new_last)
+          _G.changed = { first, last, new_last }
+        end,
+      })
+    end, path)
+    feed('ggjA more<Esc>')
+    flush()
+    eq(
+      { 1, 2, 2 },
+      on_remote(function()
+        return _G.changed
+      end)
+    )
+  end)
+
+  -- Nvim reports each of these changes of an emptied buffer wrongly.
+  for name, keys in pairs({
+    [':append'] = ':append<CR>x<CR>.<CR>',
+    [':diffput'] = ':diffthis | vnew | call setline(1, "x") | diffthis | diffput | bwipeout!<CR>',
+    ['a visual put of an empty register'] = 'viwpix<Esc>',
+  }) do
+    it(('gives both sides the same text after %s in an emptied buffer'):format(name), function()
+      local path = open_lines({ 'one' })
+      feed('"_dd' .. keys) -- Keeps the register empty.
+      feed('Otyped<Esc>')
+      expect_both(path, { 'typed', 'x' })
+    end)
+  end
+
   --- Makes one random edit in the current local buffer.
   ---
   --- @param text string
@@ -199,7 +242,9 @@ describe('remotesync typing', function()
       ok(changes >= 100, 'at least 100 edits which change the text', changes)
       expect_both(path, text)
     end)
-    assert(passed, ('REMOTESYNC_SEED=%d: %s'):format(seed, err))
+    if not passed then
+      error(('REMOTESYNC_SEED=%d: %s'):format(seed, err), 0)
+    end
   end)
 
   it("does not send previews of 'inccommand'", function()
@@ -234,6 +279,23 @@ describe('remotesync typing', function()
       expect_both(path, { 'added', 'one' })
     end)
   end
+
+  it('stops sending if an autocommand changes the text before the buffer has its name', function()
+    command('autocmd OptionSet undolevels call append(0, "added")')
+    expect_stopped(open_lines({ 'one' }))
+    neq({ 'one' }, n.buf_lines(0))
+  end)
+
+  it('edits text which the remote has changed before', function()
+    local path = new_file('one\n')
+    on_remote(function(p)
+      vim.cmd.edit(p)
+      vim.api.nvim_buf_set_lines(0, -1, -1, true, { 'unsaved' })
+    end, path)
+    open(path)
+    feed('A two<Esc>')
+    expect_both(path, { 'one two', 'unsaved' })
+  end)
 
   it('keeps two open files apart, also while one is hidden', function()
     local path1, buf1 = open_lines({ 'first' })
@@ -292,12 +354,31 @@ describe('remotesync typing', function()
       eq(before, remote_lines(path))
       eq({ 'one two three four' }, n.buf_lines(0))
       expect_no_messages()
-      -- An error in a notification is only logged. Call it directly, with the first id.
+      -- Edits of a dropped target raise no error. In a notification it would only be logged, so
+      -- call the function directly. The first target has the id 1.
       on_remote(function()
         require('nvim.remotesync')._remote_edit(1, 0, 0, {})
       end)
     end)
   end
+
+  it('drops an edit which does not fit the remote text, and all later ones', function()
+    local path = open_lines({ 'one' })
+    on_remote(function()
+      require('nvim.remotesync')._remote_edit(1, 5, 6, { 'x' })
+    end)
+    feed('A two<Esc>')
+    flush()
+    eq({ 'one' }, remote_lines(path))
+  end)
+
+  it('stops sending with one warning if the buffer is renamed', function()
+    local path = open_lines({ 'one' })
+    command('file Xmine')
+    feed('A two<Esc>A three<Esc>')
+    expect_stopped(path)
+    eq({ 'one two three' }, n.buf_lines(0))
+  end)
 
   it('warns once if the connection is lost, and typing goes on', function()
     open_lines({ 'one' })
@@ -307,9 +388,9 @@ describe('remotesync typing', function()
     end)
     feed('A two<CR>three<Esc>')
     eq({ 'one two', 'three' }, n.buf_lines(0))
-    command('bwipeout!')
+    command('bwipeout!') -- Closing the lost connection again gives no error.
     retry(nil, nil, function()
-      eq('remotesync: lost connection to the remote', n.exec_capture('messages'))
+      eq('remotesync: edits are no longer sent to the remote', n.exec_capture('messages'))
     end)
   end)
 
@@ -319,10 +400,9 @@ describe('remotesync typing', function()
       feed('A two<Esc>')
       command(cmd)
       eq({ '' }, n.buf_lines(0))
-      feed('Aafter<Esc>')
+      feed('Aafter<Esc>') -- Not sent: the connection belonged to the unloaded text.
       retry(nil, nil, function()
-        eq({}, socket_chans())
-        eq({}, socket_chans(remote))
+        eq({ {}, {} }, { socket_chans(), socket_chans(remote) })
       end)
       eq({ 'one two' }, remote_lines(path))
       expect_no_messages()
@@ -331,14 +411,9 @@ describe('remotesync typing', function()
 
   it('rejects API calls which the remote sends later', function()
     open_lines({ 'one' })
-    local err = on_remote(function()
-      for _, chan in ipairs(vim.api.nvim_list_chans()) do
-        if chan.stream == 'socket' then
-          return select(2, pcall(vim.rpcrequest, chan.id, 'nvim_command', 'let g:pwned = 1'))
-        end
-      end
-    end)
-    eq('Rejected API call from untrusted peer: nvim_command', err)
+    local request = { socket_chans(remote)[1], 'nvim_command', 'let g:pwned = 1' }
+    local _, err = remote:request('nvim_call_function', 'rpcrequest', request)
+    matches('Rejected API call from untrusted peer: nvim_command', err[2])
     eq(0, n.fn.exists('g:pwned'))
   end)
 end)
