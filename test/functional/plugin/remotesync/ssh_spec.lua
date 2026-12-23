@@ -290,6 +290,18 @@ describe('remotesync over ssh', function()
     matches('no answer within', t.pcall_err(n.command, 'edit ssh://box/~/x'))
   end)
 
+  it('uses a build of Nvim there which is not installed', function()
+    n.mkdir_p(remote_file('src/build/bin'))
+    assert(vim.uv.fs_symlink(vim.fs.abspath(n.nvim_prog), remote_file('src/build/bin/nvim')))
+    assert(vim.uv.fs_symlink(vim.fs.abspath('runtime'), remote_file('src/runtime')))
+    t.write_file(remote_file('.profile'), 'export PATH="$HOME/src/build/bin:$PATH"\n')
+    n.command('edit ssh://box/~/proj/b.txt')
+    eq({ 'bee' }, lines())
+    local chan = server_chan()
+    eq(remote_file('src/runtime'), vim.rpcrequest(chan, 'nvim_eval', '$VIMRUNTIME'))
+    vim.fn.chanclose(chan)
+  end)
+
   it('says that the Nvim there is too old', function()
     local wrapper = t.read_file(remote_file('bin/nvim'))
     local old = [[--cmd "lua package.preload['nvim.remotesync.ssh'] = error"]]

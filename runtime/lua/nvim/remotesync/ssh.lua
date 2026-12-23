@@ -24,12 +24,17 @@ local start_script = [[
 path=$("${SHELL:-/bin/sh}" -lc env </dev/null 2>/dev/null | sed -n 's/^PATH=//p' | tail -n 1)
 PATH=${path:-$PATH}
 export PATH
-if ! command -v nvim >/dev/null; then
+if ! nvim=$(command -v nvim); then
   echo 'no "nvim" in the $PATH of a login shell there' >&2
   exit 1
 fi
+# A build which is not installed does not find its runtime files by itself.
+src=${nvim%/build/bin/nvim}
+if [ -z "$VIMRUNTIME" ] && [ -d "$src/runtime" ]; then
+  export VIMRUNTIME="$src/runtime"
+fi
 exec nvim --clean --headless -i NONE "+lua local ok, ssh = pcall(require, 'nvim.remotesync.ssh') \
-  if ok then ssh._serve() else io.stderr:write('the Nvim there has no remotesync module\n') end" \
+  if ok then ssh._serve() else io.stderr:write('\nthe Nvim there has no remotesync module\n') end" \
   +qa! </dev/null
 ]]
 
