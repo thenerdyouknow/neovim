@@ -133,7 +133,7 @@ end
 --- wait, and does nothing if it was called for this channel before.
 ---
 --- @param buf integer
---- @param addr string Socket of the remote.
+--- @param addr string Of the remote: its socket, or `ssh://[user@]host[:port]`.
 --- @param chan integer
 --- @param id string Names the remote buffer, as in `_remote_edit()`.
 function M.attach(buf, addr, chan, id)
@@ -169,6 +169,10 @@ function M.attach(buf, addr, chan, id)
     end
   end)
 
+  -- A read or save has just connected, so there is a tunnel to take the socket of.
+  if vim.startswith(addr, 'ssh://') then
+    addr = assert(require('nvim.remotesync.ssh').sock_of(addr))
+  end
   session.pipe:connect(
     addr,
     vim.schedule_wrap(function(err)

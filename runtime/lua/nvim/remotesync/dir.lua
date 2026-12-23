@@ -95,6 +95,9 @@ end
 local function open_parent(name)
   local server, path = name:match('^(remotesync://[^/]+/)(.+)$')
   if not path then
+    server, path = name:match('^(ssh://[^/]+)(/.+)$')
+  end
+  if not path then
     return
   end
   path = path:gsub('(.)[/\\]+$', '%1')
@@ -117,6 +120,8 @@ function M.list(buf, name)
     open = function(_, dir_name, entry)
       -- A typed name need not end in "/". Not joinpath(), which would join the "//" of the name.
       local prefix = dir_name:find('/$') and dir_name or dir_name .. '/'
+      -- "ssh://host" alone is the home directory.
+      prefix = prefix:gsub('^(ssh://[^/]+/)$', '%1~/')
       try_visit(prefix .. entry.name .. (entry.dir and '/' or ''))
     end,
     open_parent = function(_, dir_name)
@@ -156,7 +161,8 @@ end
 --- @return nvim.dir.Entry[]
 function M._remote_list(path)
   local entries --- @type nvim.dir.Entry[]?
-  require('nvim.dir.fs').list(0, path, function(err, result)
+  -- "~" in a name of ssh://.
+  require('nvim.dir.fs').list(0, vim.fn.fnamemodify(path, ':p'), function(err, result)
     if err then
       error(err, 0)
     end

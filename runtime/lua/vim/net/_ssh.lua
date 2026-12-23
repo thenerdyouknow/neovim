@@ -364,7 +364,8 @@ end
 --- `ssh_args` are inserted before the target; `remote_cmd` is appended after the target.
 ---
 ---@param ssh_uri vim.Uri & {host:string, config?:string}
----@param opts? { ssh_args?: string[], remote_cmd?: string[] }
+---@param opts? { ssh_args?: string[], remote_cmd?: string[], strict?: boolean } `strict`: an
+--- unknown host fails, its key is not recorded.
 ---@return string[]
 local function get_ssh_cmd(ssh_uri, opts)
   opts = opts or {}
@@ -408,7 +409,7 @@ local function get_ssh_cmd(ssh_uri, opts)
   local config = ('\n%s'):format(ssh_uri.config)
   -- At the default `ask`, BatchMode fails on an unknown host key. `accept-new` records it instead,
   -- as if the user typed "yes"; a changed key still fails. An explicit ssh_config value is kept.
-  if config:match('\nstricthostkeychecking (%S+)') == 'ask' then
+  if not opts.strict and config:match('\nstricthostkeychecking (%S+)') == 'ask' then
     vim.list_extend(ssh_cmd, { '-o', 'StrictHostKeyChecking=accept-new' })
   end
   -- At the default 0, a dropped connection (e.g. after sleep) leaves the session frozen until TCP
@@ -427,6 +428,7 @@ local function get_ssh_cmd(ssh_uri, opts)
 
   return ssh_cmd
 end
+M._get_ssh_cmd = get_ssh_cmd -- Also for |remotesync|.
 
 --- Runs the local `$VIMRUNTIME/scripts/remote_ssh.sh` on the remote host. The script goes to
 --- `sh -s` over stdin, so the remote login shell (any shell) parses only `args`. Stdin stays open:
@@ -557,6 +559,7 @@ local function answers(addr)
   pcall(vim.fn.chanclose, chan)
   return answered
 end
+M._answers = answers -- Also for |remotesync|.
 
 --- Calls API `method` on the server at `sock`. Returns its result, or nil if no answer.
 ---@param sock string
