@@ -25,7 +25,13 @@ local function check_entries(entries)
     end
     local name = entry.name
     local is_dots = name == '.' or name == '..'
-    if name ~= '' and not is_dots and not name:find('/') and remotesync._one_line(name) == name then
+    -- No "`" either: a path with one is refused.
+    if
+      name ~= ''
+      and not is_dots
+      and not name:find('[/`]')
+      and remotesync._one_line(name) == name
+    then
       checked[#checked + 1] = { name = name, dir = entry.dir }
     end
   end
@@ -57,7 +63,9 @@ function M.visit(name, select)
   -- As for local files: from a listing, the alternate file stays.
   local mods = { silent = true, keepalt = vim.b.nvim_dir ~= nil }
   local opts = { name, magic = { file = false }, mods = mods }
-  if is_loaded then
+  if vim.b.nvim_dir and api.nvim_buf_get_name(0) == name then
+    require('nvim.dir')._reload() -- Not also |:edit|, which would list it too.
+  elseif is_loaded then
     vim.cmd.edit(opts)
     require('nvim.dir')._reload() -- Does nothing if the buffer is no listing.
   else
@@ -98,12 +106,12 @@ end
 ---
 --- @param buf integer
 --- @param name string
-function M.show(buf, name)
+function M.list(buf, name)
   require('nvim.dir').open(buf, name, {
     list = function(_, dir_name, cb)
       local entries, err = remotesync._request_named(dir_name, request_entries)
       cb(err, entries)
-      -- The browser lists each buffer. One for each visited directory would pile up.
+      -- The browser sets 'buflisted'. One for each visited directory would pile up.
       vim.bo[buf].buflisted = false
     end,
     open = function(_, dir_name, entry)
@@ -117,6 +125,10 @@ function M.show(buf, name)
     init = function()
       vim.bo[buf].filetype = 'directory'
       local dir = require('nvim.dir')
+      -- nvim.dir does not define it with --noplugin.
+      vim.keymap.set('n', '<Plug>(nvim-dir-open)', function()
+        dir._open_entry()
+      end, { buffer = buf, silent = true, desc = 'Open directory entry' })
       for lhs, cmd in pairs({ a = 'vsplit', o = 'split' }) do
         local plug = ('<Plug>(nvim-dir-%s)'):format(cmd)
         vim.keymap.set('n', plug, function()

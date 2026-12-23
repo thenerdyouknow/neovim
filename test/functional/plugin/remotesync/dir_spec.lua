@@ -100,16 +100,6 @@ describe('remotesync directory', function()
     return message
   end
 
-  local function windows()
-    return n.exec_lua(function()
-      return {
-        layout = vim.fn.winlayout(),
-        shown = vim.tbl_map(vim.api.nvim_buf_get_name, vim.fn.tabpagebuflist()),
-        win = vim.api.nvim_get_current_win(),
-      }
-    end)
-  end
-
   it('lists directories first with :edit, without leaving a connection', function()
     command('autocmd FileType directory let g:seen = 1')
     edit(root .. '/')
@@ -119,6 +109,8 @@ describe('remotesync directory', function()
     eq(1, api.nvim_get_var('seen'))
     eq(false, api.nvim_get_option_value('modifiable', {}))
     eq(false, api.nvim_get_option_value('buflisted', {}))
+    -- A file explorer may move the listing to another window later, so it must outlive its window.
+    eq('', api.nvim_get_option_value('bufhidden', {}))
     expect_no_connection()
   end)
 
@@ -138,7 +130,15 @@ describe('remotesync directory', function()
     eq(root .. '/', path())
     eq('sub/', cursor_line())
     expect_no_connection()
-    -- A failed :edit must leave it the listing which it is.
+  end)
+
+  it('keeps the count of "-" in a listing whose typed name does not end in "/"', function()
+    edit(root .. '/sub')
+    feed('2-')
+    eq(vim.fs.dirname(root) .. '/', path())
+  end)
+
+  it('keeps a listing whose typed name does not end in "/" when :edit fails', function()
     edit(root)
     remote:close()
     n.exec_lua('pcall(vim.cmd.edit)')
@@ -188,6 +188,13 @@ describe('remotesync directory', function()
     feed('-')
     eq(root .. '/', path())
     eq('sub/', cursor_line())
+  end)
+
+  it('opens a file whose name ends in a backslash', function()
+    t.skip(t.is_os('win'), 'a separator on Windows')
+    t.write_file(root .. '/x\\', 'ex\n')
+    open(root .. '/x\\')
+    eq({ 'ex' }, lines())
   end)
 
   it('does nothing with "-" in a name without a path', function()
@@ -267,32 +274,6 @@ describe('remotesync directory', function()
     expect_no_connection()
   end)
 
-  it('survives a plugin which moves it to another window later, as a file explorer does', function()
-    n.exec_lua(function()
-      local explorer, own = vim.api.nvim_get_current_win(), vim.api.nvim_create_buf(false, true)
-      -- Not empty: :edit would reuse it.
-      vim.api.nvim_buf_set_lines(own, 0, -1, true, { 'explorer' })
-      vim.api.nvim_win_set_buf(explorer, own)
-      vim.api.nvim_create_autocmd('BufWinEnter', {
-        once = true,
-        callback = function(ev)
-          -- Puts its own buffer back at once, and shows the other one afterwards.
-          vim.schedule(function()
-            vim.api.nvim_win_set_buf(explorer, own)
-            vim.schedule(function()
-              vim.cmd.sbuffer(ev.buf)
-            end)
-          end)
-        end,
-      })
-    end)
-    open(root)
-    retry(nil, nil, function()
-      eq(2, #api.nvim_tabpage_list_wins(0))
-      eq({ 'sub/', 'a.txt', 'c.txt' }, lines())
-    end)
-  end)
-
   it('does not list into a buffer with text which has the name of a listing', function()
     command('file ' .. n.fn.fnameescape(name_of(root .. '/')))
     feed('imine<Esc>')
@@ -316,6 +297,50 @@ describe('remotesync directory', function()
     end)
     table.sort(shown)
     eq({ name_of(root .. '/'), name_of(root .. '/a.txt'), name_of(root .. '/sub/') }, shown)
+  end)
+
+  it('lists once when open() or "-" goes to the current listing', function()
+    on_remote(function()
+      local module = require('nvim.remotesync.dir')
+      local list = module._remote_list
+      _G.listed = 0
+      module._remote_list = function(p)
+        _G.listed = _G.listed + 1
+        return list(p)
+      end
+    end)
+    local function count()
+      return on_remote(function()
+        return _G.listed
+      end)
+    end
+    open('/')
+    eq(1, count())
+    open('/')
+    eq(2, count())
+    -- The parent of "/" is "/".
+    feed('-')
+    api.nvim_get_current_buf() -- Waits for the key.
+    eq(3, count())
+  end)
+
+  it('opens entries with Enter with --noplugin', function()
+    n.clear({ args = { '--noplugin' } })
+    open(root)
+    press('sub/')
+    eq({ 'b.txt' }, lines())
+  end)
+
+  it('does not source a plugin file of the user which has the name of its own', function()
+    local config = root .. '/sub/config'
+    t.mkdir(config)
+    t.mkdir(config .. '/plugin')
+    t.write_file(config .. '/plugin/remotesync.lua', 'vim.g.users_plugin = true')
+    n.clear({ args = { '--noplugin' } })
+    n.exec_lua('vim.opt.runtimepath:prepend(...)', config)
+    open(root .. '/a.txt')
+    eq(0, n.fn.exists('g:users_plugin'))
+    eq({ 'ay' }, lines())
   end)
 
   it('reads the directory again with "R" and :edit', function()
@@ -370,7 +395,8 @@ describe('remotesync directory', function()
   it('does not show names which are not those of one entry', function()
     answer_listing([[
       local entries = {}
-      for _, name in ipairs({ '', '.', '..', 'a/b', '/etc', 'x\ny', 'x\27y', 'x\ry', 'ok' }) do
+      local names = { '', '.', '..', 'a/b', '/etc', 'x\ny', 'x\27y', 'x\ry', 'x`y', 'ok' }
+      for _, name in ipairs(names) do
         entries[#entries + 1] = { name = name, dir = false }
       end
       return entries
@@ -444,8 +470,7 @@ describe('remotesync directory', function()
   end)
 
   it('keeps the text of a remote file which :edit! finds to be a directory', function()
-    open(root .. '/c.txt')
-    command('bwipeout! | edit ' .. n.fn.fnameescape(name_of(root .. '/c.txt')))
+    edit(root .. '/c.txt')
     feed('iX<Esc>')
     on_remote(function(p)
       assert(os.remove(p))

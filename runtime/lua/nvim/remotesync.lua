@@ -26,6 +26,11 @@ local save_code = [[
   return ok and result or { err = result }
 ]]
 
+--- A directory on the remote.
+---
+--- @class (private) nvim.remotesync.Dir
+--- @field path string Absolute path on the remote, ends in "/".
+
 --- @class (private) nvim.remotesync.File
 --- @field id string Names the `Target` of the edits.
 --- @field path string Absolute path on the remote.
@@ -61,7 +66,7 @@ end
 --- @param chan integer
 --- @param path string
 --- @param old_id string? As for `_remote_open()`.
---- @return nvim.remotesync.Fetched|{ path: string }
+--- @return nvim.remotesync.Fetched|nvim.remotesync.Dir
 local function request_file(chan, path, old_id)
   local opts, args = { timeout = M._timeout }, { path, chan, old_id }
   local file = vim.rpcrequest(chan, opts, 'nvim_exec_lua', open_code, args)
@@ -100,7 +105,7 @@ end
 --- @param addr string
 --- @param path string
 --- @param old_id string? As for `_remote_open()`.
---- @return nvim.remotesync.Fetched|{ path: string }
+--- @return nvim.remotesync.Fetched|nvim.remotesync.Dir
 local function fetch(addr, path, old_id)
   local chan = connect(addr)
   local ok, file = pcall(request_file, chan, path, old_id)
@@ -401,7 +406,7 @@ local function read(buf, name)
     return
   end
   if name:find('^remotesync://[^/]+/.*/$') then -- The path ends in "/".
-    require('nvim.remotesync.dir').show(buf, name)
+    require('nvim.remotesync.dir').list(buf, name)
     return
   end
   -- After a rename, the text and the id of the link are of another file.
@@ -409,9 +414,8 @@ local function read(buf, name)
   vim.bo[buf].buftype = 'acwrite'
   vim.bo[buf].swapfile = false
   vim.bo[buf].modeline = false -- The remote must not set options.
-  require('nvim.remotesync.dir').map_parent(buf, name)
 
-  local file = opening[name] --- @type (nvim.remotesync.Fetched|{ path: string })?
+  local file = opening[name] --- @type (nvim.remotesync.Fetched|nvim.remotesync.Dir)?
   local err --- @type string?
   opening[name] = nil -- An autocommand can read the buffer again, which needs a new connection.
   if not file then
@@ -419,6 +423,12 @@ local function read(buf, name)
       return fetch(addr, path, old and old.id)
     end)
   end
+  -- A directory whose name does not end in "/", for example a typed one.
+  if file and not file.id then
+    require('nvim.remotesync.dir').list(buf, name)
+    return
+  end
+  require('nvim.remotesync.dir').map_parent(buf, name)
   if not file then
     util.echo_err(assert(err))
     -- As after a lost connection: |:write| can still save the text. If there was none, the buffer
@@ -428,11 +438,6 @@ local function read(buf, name)
       attach(old)
       detect_filetype(buf)
     end
-    return
-  end
-  -- A directory whose name does not end in "/", for example a typed one.
-  if not file.id then
-    require('nvim.remotesync.dir').show(buf, name)
     return
   end
   file.buf = buf
@@ -565,8 +570,9 @@ end
 --- Opens a file or directory of a remote Nvim in the current window. Like |:edit|, it blocks until
 --- it is there. Raises an error if that fails, or if the file is already open.
 ---
---- A directory is listed as |dir| lists local ones. `:edit remotesync://<address>/<path>` does the
---- same as this, with the "/" of the address percent-encoded.
+--- A directory is listed as |dir| lists local ones. `:edit remotesync://<address>/<absolute path>`
+--- does the same as this, with the "/" of the address percent-encoded. A directory which was listed
+--- before and cannot be listed again keeps its entries, with a message only.
 ---
 --- Edits are sent to the buffer on the remote as they are made, until the local buffer is unloaded
 --- or renamed. If something else changes that buffer, later edits are dropped there, without a
@@ -589,7 +595,7 @@ end
 --- @param path string On the remote: absolute, `~`, or relative to the remote's cwd.
 --- @return integer buf
 function M.open(addr, path)
-  local file --- @type (nvim.remotesync.Fetched|{ path: string })?
+  local file --- @type (nvim.remotesync.Fetched|nvim.remotesync.Dir)?
   local ok, result = pcall(function()
     file = fetch(addr, path)
     if not file.id then
@@ -629,7 +635,10 @@ util.nvim_on({ 'BufEnter', 'FocusGained' }, group, {}, function()
   end
 end)
 -- open() needs them also if plugins were not loaded, as with --noplugin.
-vim.cmd.runtime('plugin/remotesync.lua')
+-- The one which belongs to this module: |:runtime| could find a file of the user first.
+local source = assert(debug.getinfo(1, 'S')).source
+local plugin_file = source:gsub('^@(.*)lua([/\\])nvim[/\\]', '%1plugin%2')
+vim.cmd.source({ args = { plugin_file }, magic = { file = false } })
 
 -- The remote side. Everything below runs in the remote Nvim, called through RPC.
 
@@ -760,7 +769,7 @@ end
 --- @param path string
 --- @param chan integer The local channel.
 --- @param old_id string? If the local buffer reads the file again: the id which it had.
---- @return nvim.remotesync.File|{ path: string }
+--- @return nvim.remotesync.File|nvim.remotesync.Dir
 function M._remote_open(path, chan, old_id)
   local old = targets[old_id]
   if old then
@@ -774,7 +783,8 @@ function M._remote_open(path, chan, old_id)
     end
   end
   local full_path = vim.fn.fnamemodify(path, ':p') -- Ends in a separator for a directory.
-  if not old_id and path ~= '' and full_path:find('[/\\]$') then
+  local separator_at_end = vim.fn.has('win32') == 1 and '[/\\]$' or '/$'
+  if not old_id and path ~= '' and full_path:find(separator_at_end) then
     -- Fail here, before open() has changed anything.
     if not vim.uv.fs_access(full_path, 'R') then
       error('not a readable directory', 0)
