@@ -133,10 +133,10 @@ end
 --- wait, and does nothing if it was called for this channel before.
 ---
 --- @param buf integer
---- @param name string Its buffer name, which has the socket of the remote.
+--- @param addr string Socket of the remote.
 --- @param chan integer
 --- @param id string Names the remote buffer, as in `_remote_edit()`.
-function M.attach(buf, name, chan, id)
+function M.attach(buf, addr, chan, id)
   local old = sessions[buf]
   if old then
     if old.chan == chan then
@@ -169,7 +169,6 @@ function M.attach(buf, name, chan, id)
     end
   end)
 
-  local addr = vim.uri.decode(assert(name:match('^remotesync://([^/]+)')))
   session.pipe:connect(
     addr,
     vim.schedule_wrap(function(err)

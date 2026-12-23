@@ -286,18 +286,11 @@ describe('remotesync diagnostics', function()
     eq('', api.nvim_get_vvar('errmsg'))
   end)
 
-  --- @return string name Of a remote file on the server at `addr_`.
-  local function name_on(addr_)
-    return exec_lua(function(a)
-      return 'remotesync://' .. vim.uri.encode(a, 'rfc2396') .. '//file'
-    end, addr_)
-  end
-
   --- Makes a server in the remote Nvim, which answers the first bytes it gets with `bytes`, and
   --- closes the connection when more arrive.
   ---
   --- @param bytes string
-  --- @return string name Of a file on it.
+  --- @return string addr
   local function fake_server(bytes)
     local fake = n.new_pipename()
     on_remote(function(a, b)
@@ -318,17 +311,17 @@ describe('remotesync diagnostics', function()
         end)
       end)
     end, fake, bytes)
-    return name_on(fake)
+    return fake
   end
 
   --- Connects the current buffer to a server, as after reading it over the channel `chan`.
   ---
-  --- @param name string
+  --- @param to string Address of the server.
   --- @param chan integer
-  local function connect(name, chan)
+  local function connect(to, chan)
     exec_lua(function(a, c)
       require('nvim.remotesync.diagnostic').attach(vim.api.nvim_get_current_buf(), a, c, 'id')
-    end, name, chan)
+    end, to, chan)
   end
 
   --- @param ... any Messages, encoded one after another.
@@ -394,15 +387,15 @@ describe('remotesync diagnostics', function()
     { 'the buffer is wiped out', 'bwipeout!' },
     {
       'the connection was replaced',
-      "lua require('nvim.remotesync.diagnostic').attach(vim.fn.bufnr(), _G.name, 2, 'id')",
+      "lua require('nvim.remotesync.diagnostic').attach(vim.fn.bufnr(), _G.unused, 2, 'id')",
     },
   }) do
     it('drops what arrives after ' .. case[1], function()
       command('edit ' .. new_file(''))
       record(case[2])
-      local name = fake_server(encode(diagnostics_message('first'), diagnostics_message('late')))
-      exec_lua('_G.name = ...', name_on(n.new_pipename()))
-      connect(name, 1)
+      local fake = fake_server(encode(diagnostics_message('first'), diagnostics_message('late')))
+      exec_lua('_G.unused = ...', n.new_pipename())
+      connect(fake, 1)
       retry(nil, nil, function()
         eq(true, #exec_lua('return _G.seen') > 0)
       end)
@@ -414,13 +407,13 @@ describe('remotesync diagnostics', function()
 
   it('logs nothing about a connection which was replaced before it was made', function()
     local before = failures()
-    local name = fake_server(encode(diagnostics_message('shown')))
+    local fake = fake_server(encode(diagnostics_message('shown')))
     exec_lua(function(a, b)
       local diagnostic = require('nvim.remotesync.diagnostic')
       local buf = vim.api.nvim_get_current_buf()
       diagnostic.attach(buf, a, 1, 'id')
       diagnostic.attach(buf, b, 2, 'id')
-    end, name_on(n.new_pipename()), name)
+    end, n.new_pipename(), fake)
     expect_shown({ 'shown' })
     eq(before, failures())
   end)
@@ -442,7 +435,7 @@ describe('remotesync diagnostics', function()
   it('goes on editing and saving if the second connection cannot be made', function()
     local before = failures()
     open(path)
-    connect(name_on(n.new_pipename()), 999)
+    connect(n.new_pipename(), 999)
     retry(nil, nil, function()
       eq(before + 1, failures())
     end)

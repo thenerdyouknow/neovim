@@ -310,7 +310,7 @@ local function save(buf, name, force)
   link.sent = api.nvim_buf_get_lines(buf, 0, -1, true)
   vim.bo[buf].modified = false
   link.warned = nil
-  diagnostic.attach(buf, name, link.chan, link.id)
+  diagnostic.attach(buf, addr, link.chan, link.id)
   return saved.size
 end
 
@@ -447,7 +447,7 @@ local function read(buf, name)
   set_text(buf, vim.split(file.text, '\n'))
   local sent = api.nvim_buf_get_lines(buf, 0, -1, true)
   attach({ buf = buf, name = name, chan = file.chan, id = file.id, sent = sent })
-  diagnostic.attach(buf, name, file.chan, file.id)
+  diagnostic.attach(buf, (parse_name(name)), file.chan, file.id)
   vim.bo[buf].modified = file.modified
   detect_filetype(buf)
 end
