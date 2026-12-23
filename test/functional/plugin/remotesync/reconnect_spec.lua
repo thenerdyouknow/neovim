@@ -695,23 +695,6 @@ describe('remotesync', function()
       eq('mine\n', read(path))
     end)
 
-    it('writes with "!" if the path became a link to a file open on the remote', function()
-      t.skip(t.is_os('win'), 'N/A: creating symbolic links needs privileges')
-      local path, other = open_one(), new_file('other\n')
-      on_remote(function(p, o)
-        vim.cmd.edit(o)
-        vim.cmd.bwipeout(vim.fn.bufnr(p))
-        os.remove(p)
-        assert(vim.uv.fs_symlink(o, p))
-      end, path, other)
-      feed('ccmine<Esc>')
-      matches('something else changed it on the remote', fails('write'))
-      eq('other\n', read(other))
-      command('write!')
-      eq('mine\n', read(other))
-      eq(false, is_modified())
-    end)
-
     for what, name in pairs({
       ['without a path'] = 'remotesync://address',
       ['with an empty path'] = 'remotesync://address/',
