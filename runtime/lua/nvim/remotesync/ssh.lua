@@ -267,7 +267,7 @@ function M._serve()
     end
     return net_ssh._answers(sock)
   end, 20)
-  if is_locked then
+  if is_locked and ok then -- Else it may still load its config: do not start another one now.
     vim.uv.fs_rmdir(lock)
   end
   if ok then
