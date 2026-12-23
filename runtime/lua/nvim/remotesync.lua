@@ -635,10 +635,7 @@ util.nvim_on({ 'BufEnter', 'FocusGained' }, group, {}, function()
   end
 end)
 -- open() needs them also if plugins were not loaded, as with --noplugin.
--- The one which belongs to this module: |:runtime| could find a file of the user first.
-local source = assert(debug.getinfo(1, 'S')).source
-local plugin_file = source:gsub('^@(.*)lua([/\\])nvim[/\\]', '%1plugin%2')
-vim.cmd.source({ args = { plugin_file }, magic = { file = false } })
+vim.cmd.runtime('plugin/remotesync.lua')
 
 -- The remote side. Everything below runs in the remote Nvim, called through RPC.
 
@@ -789,7 +786,7 @@ function M._remote_open(path, chan, old_id)
     if not vim.uv.fs_access(full_path, 'R') then
       error('not a readable directory', 0)
     end
-    return { path = (vim.fs.normalize(full_path, { plain = true }):gsub('/*$', '/')) }
+    return { path = (vim.fs.normalize(full_path, { plain = true }):gsub('/?$', '/', 1)) }
   end
   local buf = load(full_path)
   local name = api.nvim_buf_get_name(buf)

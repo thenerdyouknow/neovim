@@ -99,7 +99,7 @@ local function open_parent(name)
   end
   path = path:gsub('(.)[/\\]+$', '%1')
   local entry = vim.fs.basename(path) .. (vim.b.nvim_dir and '/' or '')
-  try_visit(server .. vim.fs.dirname(path):gsub('/*$', '/'), entry)
+  try_visit(server .. vim.fs.dirname(path):gsub('/?$', '/', 1), entry)
 end
 
 --- Lists the directory in the buffer, when it is read.
@@ -125,10 +125,6 @@ function M.list(buf, name)
     init = function()
       vim.bo[buf].filetype = 'directory'
       local dir = require('nvim.dir')
-      -- nvim.dir does not define it with --noplugin.
-      vim.keymap.set('n', '<Plug>(nvim-dir-open)', function()
-        dir._open_entry()
-      end, { buffer = buf, silent = true, desc = 'Open directory entry' })
       for lhs, cmd in pairs({ a = 'vsplit', o = 'split' }) do
         local plug = ('<Plug>(nvim-dir-%s)'):format(cmd)
         vim.keymap.set('n', plug, function()
