@@ -199,10 +199,11 @@ end
 ---
 --- @param link nvim.remotesync.Link
 local function send_changes(link)
-  link.changed = false
-  if not link.sent then
+  -- A request to a language server may have compared already.
+  if not (link.changed and link.sent) then
     return
   end
+  link.changed = false
   local current = api.nvim_buf_get_lines(link.buf, 0, -1, true)
   local first, last, lines = diff(link.sent, current)
   -- Equal, for example after a preview was taken back.
@@ -239,9 +240,7 @@ local function attach(link)
         is_scheduled = true
         vim.schedule(function()
           is_scheduled = false
-          if link.changed then -- A request to a language server may have compared already.
-            send_changes(link)
-          end
+          send_changes(link)
         end)
       end
     end,
@@ -656,9 +655,7 @@ function M._notify(buf, chan, code, ...)
     return false
   end
   -- The scheduled comparison may not have run yet.
-  if link.changed then
-    send_changes(link)
-  end
+  send_changes(link)
   local args = { link.id, chan, ... }
   return link.sent ~= nil and pcall(vim.rpcnotify, chan, 'nvim_exec_lua', code, args)
 end

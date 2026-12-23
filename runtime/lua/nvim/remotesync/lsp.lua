@@ -24,7 +24,7 @@ local request_code = "require('nvim.remotesync.lsp')._remote_request(...)"
 
 --- @param name type
 --- @return nvim.remotesync.lsp.Check
-local function a(name)
+local function of_type(name)
   return function(value)
     if type(value) == name then
       return value
@@ -32,7 +32,7 @@ local function a(name)
   end
 end
 
-local text, flag = a('string'), a('boolean')
+local text, flag = of_type('string'), of_type('boolean')
 
 --- A position, a count or an enum.
 local function uint(value)
@@ -167,27 +167,18 @@ local function tokens(value)
   end
 end
 
---- What is forwarded, with the capability for it and the check of the answer.
+--- What is forwarded, with the check of the answer.
 local methods = {
-  ['textDocument/completion'] = { 'completionProvider', completion },
-  ['completionItem/resolve'] = { 'completionProvider', item },
-  ['textDocument/hover'] = {
-    'hoverProvider',
-    object({ contents = either(markup, list(markup)) }, { range = range }),
-  },
-  ['textDocument/signatureHelp'] = { 'signatureHelpProvider', signature_help },
-  ['textDocument/declaration'] = { 'declarationProvider', locations },
-  ['textDocument/definition'] = { 'definitionProvider', locations },
-  ['textDocument/typeDefinition'] = { 'typeDefinitionProvider', locations },
-  ['textDocument/implementation'] = { 'implementationProvider', locations },
-  ['textDocument/documentHighlight'] = {
-    'documentHighlightProvider',
-    list(object({ range = range }, { kind = uint })),
-  },
-  ['textDocument/semanticTokens/full'] = {
-    'semanticTokensProvider',
-    object({ data = tokens }),
-  },
+  ['textDocument/completion'] = completion,
+  ['completionItem/resolve'] = item,
+  ['textDocument/hover'] = object({ contents = either(markup, list(markup)) }, { range = range }),
+  ['textDocument/signatureHelp'] = signature_help,
+  ['textDocument/declaration'] = locations,
+  ['textDocument/definition'] = locations,
+  ['textDocument/typeDefinition'] = locations,
+  ['textDocument/implementation'] = locations,
+  ['textDocument/documentHighlight'] = list(object({ range = range }, { kind = uint })),
+  ['textDocument/semanticTokens/full'] = object({ data = tokens }),
 }
 
 --- @param value any A provider which is a flag or options. The options are not needed here.
@@ -302,7 +293,7 @@ local function proxy(buf, chan, server, waiting)
         if cancelled then
           return
         elseif err == nil or err == vim.NIL then
-          callback(nil, methods[method][2](result, to_name))
+          callback(nil, methods[method](result, to_name))
         else
           callback(response_error(err))
         end
@@ -374,7 +365,7 @@ function M.receive(buf, chan, message)
   local event, value, id, err, result = unpack(message, 1, 5)
   if event == 'client' then
     local server = server_info(value)
-    if server and server.capabilities then
+    if server then
       start_client(buf, session, server)
     end
     return
@@ -462,13 +453,17 @@ end
 --- @param result table A completion item, list or array of items.
 --- @return table
 local function encode_data(result)
-  result = vim.deepcopy(result)
-  local tables = { result, result.itemDefaults }
-  vim.list_extend(tables, result.items or result)
-  for _, value in pairs(tables) do
+  local function encode(value)
     if type(value) == 'table' and value.data ~= nil then
       value.data = vim.json.encode(value.data)
     end
+  end
+
+  result = vim.deepcopy(result)
+  encode(result) -- A single item.
+  encode(result.itemDefaults)
+  for _, entry in ipairs(result.items or result) do
+    encode(entry)
   end
   return result
 end
@@ -483,7 +478,8 @@ end
 --- @param params table
 function M._remote_request(id, chan, client_id, request_id, method, params)
   local function answer(err, result)
-    if methods[method][1] == 'completionProvider' and type(result) == 'table' then
+    local has_data = method == 'textDocument/completion' or method == 'completionItem/resolve'
+    if has_data and type(result) == 'table' then
       result = encode_data(result)
     end
     local inbox = inboxes[id]
