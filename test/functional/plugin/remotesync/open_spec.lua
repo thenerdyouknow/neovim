@@ -590,10 +590,6 @@ describe('remotesync open()', function()
       end)
     end
 
-    it('for a directory', function()
-      expect_error('^not a readable file$', vim.fs.dirname(new_file('')))
-    end)
-
     it('for a named pipe', function()
       t.skip(t.is_os('win'), 'N/A: no named pipes in the file system')
       local path = t.tmpname(false)
