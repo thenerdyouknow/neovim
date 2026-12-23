@@ -120,7 +120,8 @@ PERFORMANCE
 
 PLUGINS
 
-• todo
+• |remotesync| edits files of another machine over SSH, without waiting for the
+  network while typing: `:edit ssh://me@server/~/project/`.
 
 LIFECYCLE
 
