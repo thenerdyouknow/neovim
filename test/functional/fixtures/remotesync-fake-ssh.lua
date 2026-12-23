@@ -47,6 +47,16 @@ elseif host == 'stranger' and not table.concat(_G.arg, ' '):find('accept-new', 1
   os.exit(255)
 end
 
+vim.api.nvim_create_autocmd('VimLeavePre', {
+  callback = function()
+    vim.uv.walk(function(handle)
+      if not handle:is_closing() then
+        handle:close()
+      end
+    end)
+  end,
+})
+
 --- Passes on what `from` receives to `to`, and closes both at the end.
 local function relay(from, to)
   from:read_start(function(_, data)

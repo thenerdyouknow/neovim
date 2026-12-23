@@ -260,8 +260,8 @@ local function proxy(buf, chan, server, waiting)
     local function exit()
       if not closing then
         closing = true
-        for id in pairs(waiting) do
-          waiting[id] = nil
+        for _, reply in pairs(waiting) do
+          reply(nil, nil, true)
         end
         dispatchers.on_exit(0, 0)
       end
@@ -289,9 +289,17 @@ local function proxy(buf, chan, server, waiting)
       then
         return false
       end
+      local timer = vim.defer_fn(function()
+        if waiting[id] then
+          waiting[id]({ message = 'no answer from the remote' })
+        end
+      end, M._timeout)
       -- Not inside the loop which reads the answers: a handler can fail, or wait for another one.
       local reply = vim.schedule_wrap(callback)
       waiting[id] = function(err, result, cancelled)
+        if not timer:is_closing() then
+          timer:close()
+        end
         done()
         if cancelled then
           return
@@ -301,11 +309,6 @@ local function proxy(buf, chan, server, waiting)
           reply(response_error(err))
         end
       end
-      vim.defer_fn(function()
-        if waiting[id] then
-          waiting[id]({ message = 'no answer from the remote' })
-        end
-      end, M._timeout)
       return true, id
     end
 

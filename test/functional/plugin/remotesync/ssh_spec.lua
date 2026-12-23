@@ -9,7 +9,9 @@ local describe, it, before_each, after_each = t.describe, t.it, t.before_each, t
 local eq, matches, retry = t.eq, t.matches, t.retry
 
 describe('remotesync over ssh', function()
-  t.skip(t.is_os('win'), 'N/A: the "other machine" needs a POSIX shell')
+  if t.skip(t.is_os('win'), 'N/A: the "other machine" needs a POSIX shell') then
+    return
+  end
 
   local dir --- @type string The other machine: short, for the socket paths.
 
@@ -295,6 +297,15 @@ describe('remotesync over ssh', function()
       return old .. ' "$@"'
     end)))
     matches('no remotesync module', t.pcall_err(n.command, 'edit ssh://box/~/x'))
+  end)
+
+  it('saves when an autocommand writes the file while leaving', function()
+    n.command('edit ssh://box/~/proj/b.txt')
+    n.command('autocmd VimLeavePre * ++nested write')
+    n.feed('ccleaving<Esc>')
+    n.expect_exit(n.command, 'qall!')
+    eq('leaving\n', t.read_file(remote_file('proj/b.txt')))
+    n.clear()
   end)
 
   it('refuses an address which could be an option or shell code', function()

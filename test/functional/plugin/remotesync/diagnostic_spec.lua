@@ -233,59 +233,6 @@ describe('remotesync diagnostics', function()
     eq('', errmsg)
   end)
 
-  it('shows only values of the right kind from a remote which sends anything', function()
-    on_remote(function()
-      require('nvim.remotesync.diagnostic')._remote_watch = function(_, chan)
-        local nan, huge = 0 / 0, 2 ^ 60
-        vim.rpcnotify(chan, 'unknown', { {} })
-        vim.rpcnotify(chan, 'remotesync_diagnostics', 'no list')
-        vim.rpcnotify(chan, 'remotesync_diagnostics', {
-          'no table',
-          { lnum = nan, col = -5, end_lnum = huge, end_col = 'x', severity = 'x', message = 5 },
-          {
-            lnum = 0.5,
-            col = huge,
-            end_lnum = -huge,
-            end_col = huge,
-            severity = 99,
-            message = 'a\0b\rc\27d\ne',
-            source = 'so\27urce',
-            code = { 'x' },
-            _tags = 'x',
-            user_data = { lsp = { relatedInformation = 5 } },
-          },
-          { lnum = 1000, col = 1000, end_lnum = 0, end_col = 0, message = 'far', code = nan },
-          { lnum = 1, col = 4, end_lnum = 1, end_col = 1, message = 'back', code = '1.5' },
-          { lnum = huge, col = 1 / 0, end_lnum = 1 / 0, end_col = 1 / 0, message = 'endless' },
-        })
-      end
-    end)
-    exec_lua(function()
-      vim.diagnostic.config({ virtual_text = true, virtual_lines = true, underline = true })
-    end)
-    open(path)
-    expect_shown({ '', 'a b c d\ne', 'far', 'back', 'endless' })
-    eq(
-      { {}, { 'so urce' } },
-      exec_lua(function()
-        return vim.tbl_map(function(d)
-          return { d.source, d.code }
-        end, vim.list_slice(vim.diagnostic.get(0), 1, 2))
-      end)
-    )
-    exec_lua(function()
-      for lnum = 0, 1 do
-        vim.diagnostic.open_float({ scope = 'line', pos = lnum })
-      end
-      vim.diagnostic.jump({ count = 1 })
-      vim.diagnostic.jump({ count = -1 })
-      vim.diagnostic.setqflist()
-      vim.diagnostic.setloclist()
-    end)
-    command('cclose | redraw')
-    eq('', api.nvim_get_vvar('errmsg'))
-  end)
-
   --- Makes a server in the remote Nvim, which answers the first bytes it gets with `bytes`, and
   --- closes the connection when more arrive.
   ---
@@ -295,9 +242,20 @@ describe('remotesync diagnostics', function()
     local fake = n.new_pipename()
     on_remote(function(a, b)
       local server = assert(vim.uv.new_pipe())
+      local handles = { server }
+      vim.api.nvim_create_autocmd('VimLeavePre', {
+        callback = function()
+          for _, handle in ipairs(handles) do
+            if not handle:is_closing() then
+              handle:close()
+            end
+          end
+        end,
+      })
       assert(server:bind(a))
       server:listen(1, function()
         local client = assert(vim.uv.new_pipe())
+        table.insert(handles, client)
         server:accept(client)
         local answered = false
         client:read_start(function(_, chunk)
@@ -353,6 +311,63 @@ describe('remotesync diagnostics', function()
       })
     end, cmd or '')
   end
+
+  it('shows only values of the right kind from a remote which sends anything', function()
+    local huge = 2 ^ 60
+    local bytes = encode({ 2, 'unknown', { {} } }, { 2, 'remotesync_diagnostics', { 'no list' } }, {
+      2,
+      'remotesync_diagnostics',
+      {
+        {
+          'no table',
+          { lnum = 'NaN', col = -5, end_lnum = huge, end_col = 'x', severity = 'x', message = 5 },
+          {
+            lnum = 0.5,
+            col = huge,
+            end_lnum = -huge,
+            end_col = huge,
+            severity = 99,
+            message = 'a\0b\rc\27d\ne',
+            source = 'so\27urce',
+            code = { 'x' },
+            _tags = 'x',
+            user_data = { lsp = { relatedInformation = 5 } },
+          },
+          { lnum = 1000, col = 1000, end_lnum = 0, end_col = 0, message = 'far', code = 'NaN' },
+          { lnum = 1, col = 4, end_lnum = 1, end_col = 1, message = 'back', code = '1.5' },
+          { lnum = huge, col = 'Inf', end_lnum = 'Inf', end_col = 'Inf', message = 'endless' },
+        },
+      },
+    })
+    -- As floats. Nvim itself cannot send NaN without undefined behavior.
+    bytes = bytes:gsub('\163NaN', '\203\127\248\0\0\0\0\0\0')
+    bytes = bytes:gsub('\163Inf', '\203\127\240\0\0\0\0\0\0')
+    exec_lua(function()
+      vim.diagnostic.config({ virtual_text = true, virtual_lines = true, underline = true })
+    end)
+    command('edit ' .. path)
+    connect(fake_server(bytes), 1)
+    expect_shown({ '', 'a b c d\ne', 'far', 'back', 'endless' })
+    eq(
+      { {}, { 'so urce' } },
+      exec_lua(function()
+        return vim.tbl_map(function(d)
+          return { d.source, d.code }
+        end, vim.list_slice(vim.diagnostic.get(0), 1, 2))
+      end)
+    )
+    exec_lua(function()
+      for lnum = 0, 1 do
+        vim.diagnostic.open_float({ scope = 'line', pos = lnum })
+      end
+      vim.diagnostic.jump({ count = 1 })
+      vim.diagnostic.jump({ count = -1 })
+      vim.diagnostic.setqflist()
+      vim.diagnostic.setloclist()
+    end)
+    command('cclose | redraw')
+    eq('', api.nvim_get_vvar('errmsg'))
+  end)
 
   it('ignores messages which it does not expect', function()
     local before = failures()
