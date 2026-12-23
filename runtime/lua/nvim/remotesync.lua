@@ -445,8 +445,8 @@ local function read(buf, name)
 end
 
 --- Runs |:edit| which shows the remote file or directory `name`, and reads it if |:edit| ran no
---- |BufReadCmd|: while an autocommand waits, in one without "nested", or with 'eventignore'. Without
---- this the buffer would be empty.
+--- |BufReadCmd|: while an autocommand waits, in one without "nested", or with 'eventignore'. The
+--- buffer would be empty then.
 ---
 --- @param name string
 --- @param opts table For `vim.cmd.edit()`.
