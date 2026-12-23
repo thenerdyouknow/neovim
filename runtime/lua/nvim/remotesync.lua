@@ -131,12 +131,9 @@ end
 --- @return string path
 local function parse_name(name)
   if vim.startswith(name, 'ssh://') then
-    local addr, path = name:match('^(ssh://[^/]+)(.*)$')
-    if not addr then
-      error('expected ssh://[user@]host[:port]/path', 0)
-    end
+    local addr, path = name:match('^(ssh://[^/]*)(.*)$') -- get_sock() checks the address.
     -- Without a path: the home directory.
-    return addr, path == '' and '~' or (assert(path):gsub('^/~', '~'))
+    return assert(addr), path == '' and '~' or (assert(path):gsub('^/~', '~'))
   end
   local addr, path = name:match('^remotesync://([^/]+)/(.+)$')
   -- A relative path could mean another file after a restart of the remote.

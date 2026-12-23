@@ -8,7 +8,6 @@
 
 local api = vim.api
 local net_ssh = require('vim.net._ssh')
-local nvim_on = require('vim._core.util').nvim_on
 
 local M = {}
 
@@ -172,25 +171,7 @@ function M.get_sock(addr)
   return tunnel.sock
 end
 
-nvim_on('VimLeavePre', api.nvim_create_augroup('nvim.remotesync.ssh', { clear = true }), {
-  desc = 'Stop the SSH tunnels of remotesync',
-}, function()
-  for _, tunnel in pairs(tunnels) do
-    tunnel.proc:kill('sigterm')
-  end
-end)
-
 -- The other machine.
-
---- @param sock string
---- @return boolean
-local function is_listening(sock)
-  local ok, chan = pcall(vim.fn.sockconnect, 'pipe', sock)
-  if ok then
-    vim.fn.chanclose(chan --[[@as integer]])
-  end
-  return ok
-end
 
 --- Quits this server once it had no client for `limit` milliseconds, unless text is unsaved.
 ---
@@ -242,19 +223,16 @@ function M._serve()
   end
   local is_locked = false
   local ok = vim.wait(10000, function()
-    if not is_locked and not is_listening(sock) and vim.uv.fs_mkdir(lock, 448) then
+    if not is_locked and not net_ssh._answers(sock) and vim.uv.fs_mkdir(lock, 448) then
       is_locked = true
-      -- Again: another one can have started it since the check above.
-      if not is_listening(sock) then
-        vim.uv.fs_unlink(sock) -- Left by a server which was killed.
-        local reap = '+lua require("nvim.remotesync.ssh")._reap()'
-        vim.fn.jobstart(
-          { vim.v.progpath, '--headless', '--listen', sock, reap },
-          { detach = true, stdin = 'null', cwd = vim.uv.os_homedir() }
-        )
-      end
+      -- Nvim itself replaces the socket of a killed server, and quits if another one listens.
+      local reap = '+lua require("nvim.remotesync.ssh")._reap()'
+      vim.fn.jobstart(
+        { vim.v.progpath, '--headless', '--listen', sock, reap },
+        { detach = true, stdin = 'null', cwd = vim.uv.os_homedir() }
+      )
     end
-    return is_listening(sock)
+    return net_ssh._answers(sock)
   end, 20)
   if is_locked then
     vim.uv.fs_rmdir(lock)

@@ -5,7 +5,6 @@
 -- bytes itself: killing it cuts the connections, as a lost link does.
 --
 -- {dir}/pid gets the PID of the latest tunnel, {dir}/log one line of args per run.
--- {dir}/delay: milliseconds which each message takes through the tunnel, in each direction.
 -- The hosts "nohost", "nokey" and "stranger" fail as ssh does. "noforward" refuses to forward.
 
 io.stdout:setvbuf('no')
@@ -48,31 +47,25 @@ elseif host == 'stranger' and not table.concat(_G.arg, ' '):find('accept-new', 1
   os.exit(255)
 end
 
---- Passes on what `from` receives to `to`, after `delay` ms, and closes both at the end.
-local function relay(from, to, delay)
+--- Passes on what `from` receives to `to`, and closes both at the end.
+local function relay(from, to)
   from:read_start(function(_, data)
-    local timer = assert(vim.uv.new_timer())
-    timer:start(delay, 0, function()
-      timer:close()
-      if data then
-        if not to:is_closing() then
-          to:write(data)
-        end
-      else
-        for _, pipe in ipairs({ from, to }) do
-          if not pipe:is_closing() then
-            pipe:close()
-          end
-        end
+    if data then
+      if not to:is_closing() then
+        to:write(data)
       end
-    end)
+      return
+    end
+    for _, pipe in ipairs({ from, to }) do
+      if not pipe:is_closing() then
+        pipe:close()
+      end
+    end
   end)
 end
 
 if opts.L then
   local sock, remote_sock = opts.L:match('^([^:]+):([^:]+)$')
-  local file = io.open(vim.fs.joinpath(dir, 'delay'))
-  local delay = file and tonumber(file:read('*a')) or 0
   local listener = assert(vim.uv.new_pipe())
   assert(listener:bind(sock))
   assert(listener:listen(16, function()
@@ -87,8 +80,8 @@ if opts.L then
         near:close()
         return
       end
-      relay(near, far, delay)
-      relay(far, near, delay)
+      relay(near, far)
+      relay(far, near)
     end)
   end))
   append('pid', tostring(vim.uv.os_getpid()), 'w')
