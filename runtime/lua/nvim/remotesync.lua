@@ -97,6 +97,9 @@ end
 --- @param addr string
 --- @return integer chan
 local function connect(addr)
+  if vim.startswith(addr, 'ssh://') then
+    addr = require('nvim.remotesync.ssh').get_sock(addr)
+  end
   -- "trust": reject API calls from the remote, which could run any code.
   return vim.fn.sockconnect('pipe', addr, { rpc = true, trust = false })
 end
@@ -122,10 +125,16 @@ end
 
 --- Takes a buffer name apart.
 ---
---- @param name string "remotesync://<encoded address>/<absolute path>"
+--- @param name string "remotesync://<encoded address>/<absolute path>", or
+--- "ssh://[user@]host[:port]/<path>", where "/~/" is the home directory there.
 --- @return string addr
 --- @return string path
 local function parse_name(name)
+  if vim.startswith(name, 'ssh://') then
+    local addr, path = name:match('^(ssh://[^/]*)(.*)$') -- get_sock() checks the address.
+    -- Without a path: the home directory.
+    return assert(addr), path == '' and '~' or (assert(path):gsub('^/~', '~'))
+  end
   local addr, path = name:match('^remotesync://([^/]+)/(.+)$')
   -- A relative path could mean another file after a restart of the remote.
   if not (addr and path and (path:find('^[/\\]') or path:find('^[A-Za-z]:[/\\]'))) then
@@ -337,7 +346,7 @@ end
 ---
 --- @param ev vim.api.keyset.create_autocmd.callback_args
 local function on_write(ev)
-  local path = ev.match:gsub('^remotesync://[^/]*/', '')
+  local path = ev.match:gsub('^remotesync://[^/]*/', ''):gsub('^ssh://[^/]*', ''):gsub('^/~', '~')
   local ok, result = pcall(save, ev.buf, ev.match, vim.v.cmdbang == 1)
   if ok then
     show_written(ev.buf, path, result)
@@ -407,7 +416,7 @@ local function read(buf, name)
   if link and not link.unloaded_lines then
     return
   end
-  if name:find('^remotesync://[^/]+/.*/$') then -- The path ends in "/".
+  if name:find('^%a+://[^/]+/.*/$') then -- The path ends in "/".
     require('nvim.remotesync.dir').list(buf, name)
     return
   end
@@ -432,7 +441,8 @@ local function read(buf, name)
   end
   require('nvim.remotesync.dir').map_parent(buf, name)
   if not file then
-    util.echo_err(assert(err))
+    -- "_truncate": do not wait for a key.
+    api.nvim_echo({ { assert(err) } }, true, { err = true, _truncate = true })
     -- As after a lost connection: |:write| can still save the text. If there was none, the buffer
     -- stays empty, and |:write| refuses.
     if old then
@@ -535,6 +545,13 @@ end
 --- @param path string Absolute path on the remote.
 --- @return string name Of the buffer.
 local function name_of(addr, path)
+  if vim.startswith(addr, 'ssh://') then
+    -- The remote chose the path: without a "/" it would continue the host.
+    if path:sub(1, 1) ~= '/' then
+      error('not a valid path', 0)
+    end
+    return addr .. path
+  end
   -- The encoded address has no "/", so the first one ends it. The path follows as it is.
   return ('remotesync://%s/%s'):format(vim.uri.encode(addr, 'rfc2396'), path)
 end
@@ -597,7 +614,8 @@ end
 --- |:edit| reads the file again. With "!" it also drops your changes on the remote, unless
 --- something else changed the text there. Then both stay.
 ---
---- @param addr string Absolute socket path of the remote server.
+--- @param addr string Absolute socket path of the remote server, or `ssh://[user@]host[:port]`,
+--- which connects by itself. So does `:edit ssh://[user@]host[:port]/<path>`.
 --- @param path string On the remote: absolute, `~`, or relative to the remote's cwd.
 --- @return integer buf
 function M.open(addr, path)
@@ -879,7 +897,7 @@ function M._remote_save(id, chan, path, lines, force)
         or 'the remote no longer knows this buffer'
       error(reason .. ' (use :w! to overwrite)', 0)
     end
-    local buf = load(target and target.name or path) -- It may have been closed.
+    local buf = load(target and target.name or vim.fn.fnamemodify(path, ':p')) -- It may be closed.
     target = target or { name = api.nvim_buf_get_name(buf) }
     target.buf = buf
     -- If this save fails, the next one needs "!" again, also after opening or reading anew.
