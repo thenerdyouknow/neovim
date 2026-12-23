@@ -293,6 +293,7 @@ describe('remotesync typing', function()
     local path = open_lines({ 'one' })
     local other = n.new_session(true)
     exec_lua_in(other, 2, function(a, p)
+      vim.o.autoread = false -- Else it can read the first edit before it makes its own.
       require('nvim.remotesync').open(a, p)
     end, addr, path)
 
