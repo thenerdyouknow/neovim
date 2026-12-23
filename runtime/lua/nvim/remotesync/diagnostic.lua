@@ -197,7 +197,15 @@ function M.attach(buf, addr, chan, id)
   )
 end
 
-nvim_on('ChanClose', api.nvim_create_augroup('nvim.remotesync.diagnostic'), function()
+local augroup = api.nvim_create_augroup('nvim.remotesync.diagnostic')
+
+nvim_on('VimLeavePre', augroup, function()
+  for _, session in pairs(sessions) do
+    close(session)
+  end
+end)
+
+nvim_on('ChanClose', augroup, function()
   for buf, session in pairs(sessions) do
     if session.chan == assert(vim.v.event.info).id then
       sessions[buf] = nil

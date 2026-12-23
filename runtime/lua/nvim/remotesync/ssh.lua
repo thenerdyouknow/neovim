@@ -8,6 +8,7 @@
 
 local api = vim.api
 local net_ssh = require('vim.net._ssh')
+local nvim_on = require('vim._core.util').nvim_on
 
 local M = {}
 
@@ -171,6 +172,14 @@ function M.get_sock(addr)
   return tunnel.sock
 end
 
+local group = api.nvim_create_augroup('nvim.remotesync.ssh')
+
+nvim_on('VimLeavePre', group, function()
+  for _, tunnel in pairs(tunnels) do
+    tunnel.proc:kill('sigterm')
+  end
+end)
+
 -- The other machine.
 
 --- Quits this server once it had no client for `limit` milliseconds, unless text is unsaved.
@@ -180,7 +189,8 @@ function M._reap(limit)
   limit = limit or idle_limit
   local interval = math.min(limit, 60000)
   local idle = 0
-  assert(vim.uv.new_timer()):start(
+  local timer = assert(vim.uv.new_timer())
+  timer:start(
     interval,
     interval,
     vim.schedule_wrap(function()
@@ -195,6 +205,9 @@ function M._reap(limit)
       end
     end)
   )
+  nvim_on('VimLeavePre', group, function()
+    timer:close()
+  end)
 end
 
 --- Starts the server of this user unless it runs, and prints its socket. The server has the user's
