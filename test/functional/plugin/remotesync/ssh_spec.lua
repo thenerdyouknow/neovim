@@ -9,7 +9,9 @@ local describe, it, before_each, after_each = t.describe, t.it, t.before_each, t
 local eq, matches, retry = t.eq, t.matches, t.retry
 
 describe('remotesync over ssh', function()
-  t.skip(t.is_os('win'), 'N/A: the "other machine" needs a POSIX shell')
+  if t.skip(t.is_os('win'), 'N/A: the "other machine" needs a POSIX shell') then
+    return
+  end
 
   local dir --- @type string The other machine: short, for the socket paths.
 
