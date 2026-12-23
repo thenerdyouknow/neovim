@@ -217,6 +217,19 @@ function M._reap(limit)
   end)
 end
 
+--- Makes this Nvim the server, once its config is loaded: a file which is opened before that gets
+--- no filetype, and so no language server.
+---
+--- @param sock string
+function M._listen(sock)
+  M._reap()
+  nvim_on('VimEnter', group, function()
+    if not pcall(vim.fn.serverstart, sock) then
+      vim.cmd('qall!') -- Another server was faster.
+    end
+  end)
+end
+
 --- Starts the server of this user unless it runs, and prints its socket. The server has the user's
 --- config, and outlives the SSH connection, with unsaved text and language servers.
 function M._serve()
@@ -242,19 +255,19 @@ function M._serve()
     vim.uv.fs_rmdir(lock) -- Left by one which was killed.
   end
   local is_locked = false
-  local ok = vim.wait(10000, function()
+  local ok = vim.wait(25000, function() -- Less than the time limit of the other side.
     if not is_locked and not net_ssh._answers(sock) and vim.uv.fs_mkdir(lock, 448) then
       is_locked = true
-      -- Nvim itself replaces the socket of a killed server, and quits if another one listens.
-      local reap = '+lua require("nvim.remotesync.ssh")._reap()'
+      -- Nvim itself replaces the socket of a killed server.
+      local listen = ('+lua require("nvim.remotesync.ssh")._listen(%q)'):format(sock)
       vim.fn.jobstart(
-        { vim.v.progpath, '--headless', '--listen', sock, reap },
+        { vim.v.progpath, '--headless', listen },
         { detach = true, stdin = 'null', cwd = vim.uv.os_homedir() }
       )
     end
     return net_ssh._answers(sock)
   end, 20)
-  if is_locked then
+  if is_locked and ok then -- Else it may still load its config: do not start another one now.
     vim.uv.fs_rmdir(lock)
   end
   if ok then
