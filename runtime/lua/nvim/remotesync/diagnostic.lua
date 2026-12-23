@@ -68,9 +68,10 @@ end
 local function to_code(value)
   local number = tonumber(value)
   -- |setqflist()| takes only an integer. NaN fails both checks.
-  if not number or number % 1 == 0 and math.abs(number) < 2 ^ 30 then
-    return type(value) == 'number' and value --[[@as integer]] or to_text(value)
+  if number and not (number % 1 == 0 and math.abs(number) < 2 ^ 30) then
+    return nil
   end
+  return type(value) == 'number' and value --[[@as integer]] or to_text(value)
 end
 
 --- Builds a diagnostic from what the remote sent, which can be anything.
@@ -102,7 +103,7 @@ end
 --- @param msg any
 local function receive(session, id, msg)
   local buf = session.buf
-  if session.pipe:is_closing() or type(msg) ~= 'table' then
+  if type(msg) ~= 'table' then
     return
   end
   local kind, second, third, result = unpack(msg, 1, 4)
@@ -149,43 +150,39 @@ function M.attach(buf, name, chan, id)
   sessions[buf] = session
   local unpacker = vim.mpack.Unpacker()
 
-  local function read(_, chunk)
-    local ok, pos = true, 1
-    while ok and chunk and pos <= #chunk do
-      local msg
+  local read = vim.schedule_wrap(function(_, chunk)
+    local pos = 1
+    -- A message can close the connection, by what an autocommand does.
+    while not session.pipe:is_closing() do
+      if not chunk then
+        return stop(session)
+      elseif pos > #chunk then
+        return
+      end
+      local ok, msg
       ok, msg, pos = pcall(unpacker, chunk, pos)
-      if ok and msg ~= nil then -- Nil if the rest comes later.
-        vim.schedule(function()
-          receive(session, id, msg)
-        end)
+      if not ok then
+        return fail(session, 'the remote sent what is not MessagePack')
+      elseif msg ~= nil then -- Nil if the rest comes later.
+        receive(session, id, msg)
       end
     end
-    if not ok then
-      session.pipe:read_stop()
-      vim.schedule(function()
-        fail(session, 'the remote sent what is not MessagePack')
-      end)
-    elseif not chunk then
-      vim.schedule(function()
-        stop(session)
-      end)
-    end
-  end
+  end)
 
   local addr = vim.uri.decode(assert(name:match('^remotesync://([^/]+)')))
-  session.pipe:connect(addr, function(err)
-    if session.pipe:is_closing() then
-      return
-    elseif err then
-      vim.schedule(function()
-        fail(session, err)
-      end)
-    else
+  session.pipe:connect(
+    addr,
+    vim.schedule_wrap(function(err)
+      if session.pipe:is_closing() then
+        return
+      elseif err then
+        return fail(session, err)
+      end
       session.pipe:read_start(read)
       -- The channel which this connection is on the remote, to send to.
       session.pipe:write(vim.mpack.encode({ 0, 1, 'nvim_get_chan_info', { 0 } }))
-    end
-  end)
+    end)
+  )
 end
 
 nvim_on('ChanClose', api.nvim_create_augroup('nvim.remotesync.diagnostic'), function()
