@@ -25,7 +25,7 @@ path=$("${SHELL:-/bin/sh}" -lc env </dev/null 2>/dev/null | sed -n 's/^PATH=//p'
 PATH=${path:-$PATH}
 export PATH
 if ! command -v nvim >/dev/null; then
-  echo 'no "nvim" in $PATH there' >&2
+  echo 'no "nvim" in the $PATH of a login shell there' >&2
   exit 1
 fi
 exec nvim --clean --headless -i NONE "+lua local ok, ssh = pcall(require, 'nvim.remotesync.ssh') \
@@ -68,7 +68,8 @@ end
 --- @param remote_cmd string[]
 --- @return string[]
 local function ssh_cmd(uri, ssh_args, remote_cmd)
-  -- "strict": a name can come from a file or a session, so no host key is accepted by itself.
+  -- "strict": a name can come from a file or a session, so an unknown host key is not accepted,
+  -- unless ssh_config says so.
   -- "-S none": a shared connection would keep the forward, and outlive Nvim.
   local args = vim.list_extend({ '-S', 'none' }, ssh_args)
   return net_ssh._get_ssh_cmd(uri, { strict = true, ssh_args = args, remote_cmd = remote_cmd })
@@ -99,7 +100,7 @@ local function start_server(uri)
     error(('no answer within %s seconds'):format(M._timeout / 1000), 0)
   end
   -- It goes into an argument of `ssh`, where ":" separates the two ends and "%" is expanded.
-  local sock = ('\n' .. out.stdout):match('\nNVIM_SOCK=(/[A-Za-z0-9_./%-]+)\n')
+  local sock = ('\n' .. out.stdout):match('\nNVIM_SOCK=(/[A-Za-z0-9_./+%-]+)\n')
   if not sock then
     error(failure(uri, assert(out.stderr)) or ('ssh failed with code %d'):format(out.code), 0)
   end
@@ -126,13 +127,14 @@ local function open_tunnel(uri, remote_sock)
   }, function(out)
     exit = out
   end)
-  vim.wait(M._timeout, function()
+  local _, wait_error = vim.wait(M._timeout, function()
     return ready or exit ~= nil
   end, 10)
   -- The server answered there just now. If it does not here, the forward is what fails.
   if not (ready and net_ssh._answers(sock)) then
     proc:kill('sigterm')
-    local reason = exit and failure(uri, assert(exit.stderr))
+    local reason = wait_error == -2 and 'interrupted'
+      or exit and failure(uri, assert(exit.stderr))
       or ready and 'is socket forwarding allowed there? (AllowStreamLocalForwarding)'
       or ('no answer within %s seconds'):format(M._timeout / 1000)
     error('cannot forward a socket: ' .. reason, 0)

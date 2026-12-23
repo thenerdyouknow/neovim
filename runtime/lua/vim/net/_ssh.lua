@@ -365,7 +365,7 @@ end
 ---
 ---@param ssh_uri vim.Uri & {host:string, config?:string}
 ---@param opts? { ssh_args?: string[], remote_cmd?: string[], strict?: boolean } `strict`: an
---- unknown host fails, its key is not recorded.
+--- unknown host fails and its key is not recorded, unless ssh_config says so.
 ---@return string[]
 local function get_ssh_cmd(ssh_uri, opts)
   opts = opts or {}

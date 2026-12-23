@@ -549,6 +549,10 @@ end
 --- @return string name Of the buffer.
 local function name_of(addr, path)
   if vim.startswith(addr, 'ssh://') then
+    -- The remote chose the path: without a "/" it would continue the host.
+    if path:sub(1, 1) ~= '/' then
+      error('not a valid path', 0)
+    end
     return addr .. path
   end
   -- The encoded address has no "/", so the first one ends it. The path follows as it is.

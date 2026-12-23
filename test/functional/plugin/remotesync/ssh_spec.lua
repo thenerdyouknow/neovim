@@ -144,6 +144,18 @@ describe('remotesync over ssh', function()
     end)
   end)
 
+  it('opens an entry of the root directory', function()
+    n.command('edit ssh://box/')
+    retry(nil, nil, function()
+      eq(true, vim.list_contains(lines(), 'usr/'))
+    end)
+    n.fn.search('^usr/')
+    n.feed('<CR>')
+    retry(nil, nil, function()
+      eq('ssh://box/usr/', n.api.nvim_buf_get_name(0))
+    end)
+  end)
+
   it('gives open() the absolute path', function()
     local name = n.exec_lua(function()
       require('nvim.remotesync').open('ssh://box', '~/proj/b.txt')
@@ -215,7 +227,7 @@ describe('remotesync over ssh', function()
     n.mkdir_p(remote_file('none'))
     assert(vim.uv.fs_symlink('/usr/bin/env', remote_file('none/env')))
     t.write_file(remote_file('.profile'), 'export PATH="$HOME/none"\n')
-    matches('no "nvim" in %$PATH there', err('box'))
+    matches('no "nvim" in the %$PATH of a login shell there', err('box'))
 
     local screen = Screen.new(60, 8)
     n.feed(':edit ssh://nokey/~/y<CR>')
@@ -243,6 +255,31 @@ describe('remotesync over ssh', function()
       matches('expected ssh://', t.pcall_err(n.command, 'edit ' .. name))
     end
     eq('', ssh_log())
+  end)
+
+  it('refuses a path of the other machine which would change the host', function()
+    n.command('edit ssh://box/~/proj/b.txt')
+    local chan = server_chan()
+    vim.rpcrequest(
+      chan,
+      'nvim_exec_lua',
+      [[
+        require('nvim.remotesync')._remote_open = function(path)
+          return path == 'dir' and { path = '.evil/x/' }
+            or { id = 'x', path = '@evil/x', text = '', modified = false }
+        end
+      ]],
+      {}
+    )
+    vim.fn.chanclose(chan)
+    for _, path in ipairs({ 'dir', 'file' }) do
+      matches(
+        'not a valid path',
+        t.pcall_err(n.exec_lua, 'require("nvim.remotesync").open("ssh://box", ...)', path)
+      )
+    end
+    eq({ 'bee' }, lines())
+    eq(nil, ssh_log():find('evil', 1, true))
   end)
 
   it('starts one server for two first connections at once', function()

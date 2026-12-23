@@ -118,10 +118,10 @@ function M.list(buf, name)
       vim.bo[buf].buflisted = false
     end,
     open = function(_, dir_name, entry)
+      -- "ssh://host" alone is the home directory, "ssh://host/" is the root.
+      dir_name = dir_name:gsub('^ssh://[^/]+$', '%0/~')
       -- A typed name need not end in "/". Not joinpath(), which would join the "//" of the name.
       local prefix = dir_name:find('/$') and dir_name or dir_name .. '/'
-      -- "ssh://host" alone is the home directory.
-      prefix = prefix:gsub('^(ssh://[^/]+/)$', '%1~/')
       try_visit(prefix .. entry.name .. (entry.dir and '/' or ''))
     end,
     open_parent = function(_, dir_name)
