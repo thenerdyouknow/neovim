@@ -34,6 +34,7 @@ Help-link		Loaded	Short description ~
 |package-termdebug|	No	Debug inside Nvim with gdb
 |package-tohtml|	No	Convert buffer to html, syntax included
 |package-undotree|	No	Interactive textual undotree
+|remotesync|		Yes	Edit files of another machine without lag
 |pi_gzip.txt|		Yes	Reading and writing compressed files
 |pi_msgpack.txt|	No	msgpack utilities
 |pi_paren.txt|		Yes	Highlight matching parens
@@ -194,6 +195,84 @@ To enable the legacy "netrw" plugin: >vim
 
 The plugin and its mappings remain loaded (it is a core component used by
 other features such as |zip|).
+
+==============================================================================
+Builtin plugin: remotesync                       *remotesync* *remotesync.lua*
+
+Edits files of another machine, the "remote", in the Nvim on this one. Typing
+never waits for the network: the text is changed here at once, and each edit
+is then sent to an Nvim on the remote, which holds the file.
+
+Requirements:
+- This version of Nvim on both machines. On the remote, "nvim" must be in the
+  $PATH of a login shell.
+- `ssh`, able to log in without asking for a password. Connect once by hand
+  first if the host is not known yet.
+- A system other than Windows on this side.
+
+
+OPENING                                                      *remotesync-open*
+
+Use a name which starts with "ssh://", in the shell or with |:edit|: >
+    nvim ssh://me@server/~/project/
+    :edit ssh://me@server/etc/hosts
+    :edit ssh://server:2222/~/notes.txt
+<
+"/~/" is the home directory there. A directory is listed as by |dir|: <CR>
+opens an entry, "-" goes to the parent directory and "R" lists it again. The
+keys "a" and "o" of |dir| are for local directories only.
+
+This starts an Nvim on the remote, which uses the config there. It keeps
+running, so that the next start is quicker, and quits after 8 hours without a
+connection, unless it has unsaved text.
+
+To use an Nvim whose socket you can reach already, give its address: >lua
+    require('nvim.remotesync').open('/tmp/server.sock', '~/notes.txt')
+<
+
+SAVING AND READING AGAIN                                    *remotesync-write*
+
+|:write|	Saves to the file on the remote. Fails if something else changed
+		it. Changes made by autocommands there, such as formatting,
+		are shown here.
+|:write|!	Saves, and overwrites changes made by others.
+|:edit|		Reads the file again. Fails if you have unsaved changes.
+|:edit|!	Reads the file again, without your unsaved changes.
+
+When you come back to the buffer or to the Nvim window, a file which changed
+on the remote is read again. If you have unsaved changes, or 'autoread' is
+off, you are warned instead.
+
+
+LOST CONNECTIONS                                             *remotesync-lost*
+
+If the connection is lost you are warned, and can go on editing. Your text
+stays in the buffer. |:write| connects again and saves all of it. If the Nvim
+on the remote was restarted meanwhile, that takes |:write|!. To keep a copy on
+this machine: >vim
+    :write ~/copy.txt
+<
+
+LANGUAGE SERVERS                                              *remotesync-lsp*
+
+Language servers and linters run on the remote, set up by the config there.
+Their diagnostics are shown here, and each server appears as an |LSP| client
+named "remote:<name>", for hover, going to definitions, completion, signature
+help, semantic tokens and highlighting.
+
+
+LIMITATIONS                                           *remotesync-limitations*
+
+- Finding references, renaming and code actions are not available.
+- |:!|, |:grep|, |:find|, file explorers and Git plugins still work on this
+  machine.
+- Reading a file again drops its undo history, folds and extmarks.
+- A session (|:mksession|) does not connect its remote files. Use |:edit| in each.
+
+                                             *g:loaded_nvim_remotesync_plugin*
+To disable the plugin, set this before startup: >lua
+    vim.g.loaded_nvim_remotesync_plugin = 1
+<
 
 ==============================================================================
 Builtin plugin: difftool                                            *difftool*
