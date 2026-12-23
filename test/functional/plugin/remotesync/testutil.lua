@@ -13,10 +13,13 @@ local unix = 'set fileformats=unix,dos'
 --- Starts the local Nvim, and a second one as the remote. The test must close the remote. The other
 --- functions use the remote started last.
 ---
+--- @param plugins? boolean Start the local Nvim with its plugins, as a user does.
 --- @return test.Session remote
 --- @return string addr
-function M.start()
-  n.clear({ args = { '--cmd', unix } })
+function M.start(plugins)
+  n.clear(plugins and { args_rm = { '-u' }, args = { '--clean', '--cmd', unix } } or {
+    args = { '--cmd', unix },
+  })
   addr = n.new_pipename()
   remote = n.new_session(true, { args = { '--cmd', unix, '--listen', addr } })
   t.eq(true, (remote:request('nvim_eval', '1'))) -- Wait until it listens.
