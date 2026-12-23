@@ -26,6 +26,7 @@ Help-link		Loaded	Short description ~
 |matchit|		Yes	Extended |%| matching
 |matchparen|		Yes	Highlight matching pairs
 |netrw|			No	Reading and writing files over a network
+|remotesync|		Yes	Edit files of another machine without lag
 |zip|			Yes	Read-only zip archive browser
 |package-cfilter|	No	Filtering quickfix/location list
 |package-justify|	No	Justify text
@@ -34,7 +35,6 @@ Help-link		Loaded	Short description ~
 |package-termdebug|	No	Debug inside Nvim with gdb
 |package-tohtml|	No	Convert buffer to html, syntax included
 |package-undotree|	No	Interactive textual undotree
-|remotesync|		Yes	Edit files of another machine without lag
 |pi_gzip.txt|		Yes	Reading and writing compressed files
 |pi_msgpack.txt|	No	msgpack utilities
 |pi_paren.txt|		Yes	Highlight matching parens
@@ -206,9 +206,9 @@ is then sent to an Nvim on the remote, which holds the file.
 Requirements:
 - This version of Nvim on both machines. On the remote, "nvim" must be in the
   $PATH of a login shell.
-- `ssh`, able to log in without asking for a password. Connect once by hand
-  first if the host is not known yet.
-- A system other than Windows on this side.
+- `ssh`, able to log in without asking for a password or passphrase. Connect
+  once by hand first if the host is not known yet.
+- Neither side is Windows, and the SSH server allows socket forwarding.
 
 
 OPENING                                                      *remotesync-open*
@@ -218,15 +218,17 @@ Use a name which starts with "ssh://", in the shell or with |:edit|: >
     :edit ssh://me@server/etc/hosts
     :edit ssh://server:2222/~/notes.txt
 <
-"/~/" is the home directory there. A directory is listed as by |dir|: <CR>
-opens an entry, "-" goes to the parent directory and "R" lists it again. The
-keys "a" and "o" of |dir| are for local directories only.
+"/~/" is the home directory there. A directory is listed as by |dir|, with
+the same keys (|dir-mappings|).
 
 This starts an Nvim on the remote, which uses the config there. It keeps
-running, so that the next start is quicker, and quits after 8 hours without a
-connection, unless it has unsaved text.
+running, and quits after 8 hours without a connection, unless it has unsaved
+text. To stop it, for example after changing the config there (this drops
+unsaved text there): >
+    ssh me@server 'pkill -f "[n]vim-remotesync"'
+<
 
-To use an Nvim whose socket you can reach already, give its address: >lua
+To use an Nvim whose socket you can reach already, give the socket's path: >lua
     require('nvim.remotesync').open('/tmp/server.sock', '~/notes.txt')
 <
 
@@ -235,9 +237,13 @@ SAVING AND READING AGAIN                                    *remotesync-write*
 |:write|	Saves to the file on the remote. Fails if something else changed
 		it. Changes made by autocommands there, such as formatting,
 		are shown here.
-|:write|!	Saves, and overwrites changes made by others.
+|:write|!	Saves, also over changes by others or to a read-only file.
 |:edit|		Reads the file again. Fails if you have unsaved changes.
-|:edit|!	Reads the file again, without your unsaved changes.
+|:edit|!	Reads the file again and drops your changes (but see below).
+
+Unsaved text also stays on the remote when you quit or unload the buffer, and
+is shown again, as unsaved, when you open the file. |:edit|! does not drop
+such text, nor your changes if something else changed the text there too.
 
 When you come back to the buffer or to the Nvim window, a file which changed
 on the remote is read again. If you have unsaved changes, or 'autoread' is
@@ -246,28 +252,31 @@ off, you are warned instead.
 
 LOST CONNECTIONS                                             *remotesync-lost*
 
-If the connection is lost you are warned, and can go on editing. Your text
+If the connection is lost, you can go on editing. You are warned when an edit
+cannot be sent, and changes on the remote are no longer noticed. Your text
 stays in the buffer. |:write| connects again and saves all of it. If the Nvim
-on the remote was restarted meanwhile, that takes |:write|!. To keep a copy on
-this machine: >vim
+on the remote was restarted meanwhile, that takes |:write|!. To keep a local
+copy: >vim
     :write ~/copy.txt
 <
 
 LANGUAGE SERVERS                                              *remotesync-lsp*
 
-Language servers and linters run on the remote, set up by the config there.
-Their diagnostics are shown here, and each server appears as an |LSP| client
-named "remote:<name>", for hover, going to definitions, completion, signature
-help, semantic tokens and highlighting.
+Language servers and linters run on the remote, set up by the config there,
+and their diagnostics are shown here. A linter which runs on |InsertLeave| or
+|TextChanged| does not run as you type. Each language server appears as an
+|LSP| client named "remote:<name>", for hover, going to definitions,
+completion, signature help, semantic tokens and highlighting.
 
 
 LIMITATIONS                                           *remotesync-limitations*
 
-- Finding references, renaming and code actions are not available.
-- |:!|, |:grep|, |:find|, file explorers and Git plugins still work on this
-  machine.
+- Of the language server features, only those above are offered: no finding of
+  references, renaming, code actions, formatting or symbols.
+- |:!|, |:grep|, |:find| and Git plugins work on this machine only.
 - Reading a file again drops its undo history, folds and extmarks.
-- A session (|:mksession|) does not connect its remote files. Use |:edit| in each.
+- A session (|:mksession|) does not connect its remote files. Use |:edit| in
+  each.
 
                                              *g:loaded_nvim_remotesync_plugin*
 To disable the plugin, set this before startup: >lua
