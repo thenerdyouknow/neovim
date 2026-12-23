@@ -1,6 +1,7 @@
 --- Shows the diagnostics of a remote file in its local buffer. The remote sends them over a second
 --- connection, because it may not call us over the first one. This side reads that connection
---- itself: it only decodes data, so nothing from the remote is run, and nothing waits.
+--- itself: it only decodes data, so nothing from the remote is run, and nothing waits. The messages
+--- about language servers come over it too, for |nvim.remotesync.lsp|.
 
 local api = vim.api
 local nvim_on = require('vim._core.util').nvim_on
@@ -26,6 +27,7 @@ local sessions = {} --- @type table<integer, nvim.remotesync.diagnostic.Session>
 
 --- @param session nvim.remotesync.diagnostic.Session
 local function close(session)
+  require('nvim.remotesync.lsp').detach(session.buf, session.chan)
   if not session.pipe:is_closing() then
     session.pipe:close()
   end
@@ -44,7 +46,7 @@ end
 --- @param session nvim.remotesync.diagnostic.Session
 --- @param reason string
 local function fail(session, reason)
-  log.warn('no diagnostics:', reason)
+  log.warn('no diagnostics or language servers:', reason)
   stop(session)
 end
 
@@ -126,11 +128,18 @@ local function receive(session, id, msg)
       end
     end
     vim.diagnostic.set(ns, buf, diagnostics)
+  elseif
+    kind == 2
+    and second == 'remotesync_lsp'
+    and type(third) == 'table'
+    and api.nvim_buf_is_loaded(buf)
+  then
+    require('nvim.remotesync.lsp').receive(buf, session.chan, third)
   end
 end
 
---- Shows the diagnostics of the remote buffer in `buf`, until the channel `chan` closes. Does not
---- wait, and does nothing if it was called for this channel before.
+--- Shows the diagnostics of the remote buffer in `buf`, and offers its language servers, until the
+--- channel `chan` closes. Does not wait, and does nothing if it was called for this channel before.
 ---
 --- @param buf integer
 --- @param addr string Of the remote: its socket, or `ssh://[user@]host[:port]`.
@@ -199,8 +208,8 @@ end)
 
 -- The remote side. Runs in the remote Nvim, called through RPC.
 
---- Sends the diagnostics of a buffer to a channel, now and when they change, until the channel
---- closes.
+--- Sends the diagnostics and language servers of a buffer to a channel, now and when they change,
+--- until the channel closes.
 ---
 --- @param id string Names the buffer, as in `_remote_edit()`.
 --- @param chan integer
@@ -242,6 +251,7 @@ function M._remote_watch(id, chan)
     end
   end)
   send()
+  require('nvim.remotesync.lsp')._remote_watch(id, chan)
 end
 
 return M

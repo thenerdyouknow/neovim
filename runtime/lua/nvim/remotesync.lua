@@ -171,6 +171,7 @@ end
 --- @field id string Names the `Target` on the remote.
 --- @field sent string[]? The lines which the remote has. Nil if unknown: edits are not sent then.
 --- @field unloaded_lines string[]? The text which `buf` had when unloaded. Nil while attached.
+--- @field changed boolean? The buffer changed since it was last compared.
 --- @field warned boolean? A warning was shown. Cleared once the buffer is up to date again.
 
 --- The index is the buffer. An entry stays while the buffer is unloaded, for reading it again.
@@ -198,9 +199,11 @@ end
 ---
 --- @param link nvim.remotesync.Link
 local function send_changes(link)
-  if not link.sent then
+  -- A request to a language server may have compared already.
+  if not (link.changed and link.sent) then
     return
   end
+  link.changed = false
   local current = api.nvim_buf_get_lines(link.buf, 0, -1, true)
   local first, last, lines = diff(link.sent, current)
   -- Equal, for example after a preview was taken back.
@@ -232,6 +235,7 @@ local function attach(link)
     -- Only says that something changed: the reported line numbers are not always right, e.g. for
     -- `gR`. Comparing all lines is slow, so do it once for all changes of a command.
     on_lines = function()
+      link.changed = true
       if not is_scheduled then
         is_scheduled = true
         vim.schedule(function()
@@ -609,7 +613,9 @@ end
 --- closed, and |:write| connects again.
 ---
 --- The diagnostics of the remote for the file, |vim.diagnostic|, are shown in the buffer while it
---- is connected.
+--- is connected. Each language server which the remote has for the file appears as an LSP client
+--- "remote:<name>", for hover, going to definitions, completion, signature help, semantic tokens
+--- and highlighting. What edits, such as rename, is not offered.
 ---
 --- |:edit| reads the file again. With "!" it also drops your changes on the remote, unless
 --- something else changed the text there. Then both stay.
@@ -634,6 +640,41 @@ function M.open(addr, path)
     error(('cannot open %s on %s: %s'):format(path, addr, short_reason(result)), 0)
   end
   return result
+end
+
+--- For nvim.remotesync.lsp: calls a function of the remote, which gets the id of the remote buffer
+--- and `chan` first, after the edits made so far. Does not wait.
+---
+--- @param buf integer
+--- @param chan integer The channel of the edits which the caller knows.
+--- @param code string
+--- @return boolean sent
+function M._notify(buf, chan, code, ...)
+  local link = links[buf]
+  if not link or link.chan ~= chan then
+    return false
+  end
+  -- The scheduled comparison may not have run yet.
+  send_changes(link)
+  local args = { link.id, chan, ... }
+  return link.sent ~= nil and pcall(vim.rpcnotify, chan, 'nvim_exec_lua', code, args)
+end
+
+--- For nvim.remotesync.lsp: what the buffers of other files of the remote of `buf` are called.
+---
+--- @param buf integer
+--- @param home string The home directory on the remote.
+--- @return fun(path: string): string # Raises an error if the path is not absolute.
+function M._namer(buf, home)
+  local addr, own_path = parse_name(links[buf].name)
+  local has_tilde = own_path:sub(1, 1) == '~'
+  return function(path)
+    -- A file has one buffer only if its name is always written with the "~".
+    if has_tilde and vim.startswith(path, home .. '/') then
+      return addr .. '/~' .. path:sub(#home + 1)
+    end
+    return name_of(addr, path)
+  end
 end
 
 -- For the autocommands of runtime/plugin/remotesync.lua.
@@ -831,10 +872,17 @@ function M._remote_open(path, chan, old_id)
 end
 
 --- @param id string
+--- @param chan integer? The local channel, to get it only if it has the text which that one sent.
 --- @return integer? buf The buffer of an entry, unless it was closed or renamed.
-function M._remote_buf(id)
+function M._remote_buf(id, chan)
   local target = targets[id]
-  return target and is_open(target.buf, target.name) and target.buf or nil
+  if
+    target
+    and is_open(target.buf, target.name)
+    and (not chan or target.chan == chan and is_buf_unchanged(target))
+  then
+    return target.buf
+  end
 end
 
 --- Applies one edit from a local Nvim. Later edits build on it, so if it cannot be applied, or
