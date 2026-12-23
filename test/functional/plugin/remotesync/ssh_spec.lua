@@ -186,14 +186,14 @@ describe('remotesync over ssh', function()
       local buf = vim.fn.bufnr('b.txt')
       local uri = vim.uri_from_bufnr(buf):gsub('b.txt', 'a.lua')
       local pos = { line = 0, character = 6 }
-      local answers = {
+      _G.answers = {
         initialize = { capabilities = { definitionProvider = true } },
         ['textDocument/definition'] = { uri = uri, range = { start = pos, ['end'] = pos } },
       }
       local function cmd()
         return {
           request = function(method, _, callback)
-            callback(nil, answers[method])
+            callback(nil, _G.answers[method])
             return true, 1
           end,
           notify = function() end,
@@ -204,10 +204,21 @@ describe('remotesync over ssh', function()
       vim.lsp.start({ name = 'fake', cmd = cmd }, { bufnr = buf })
     ]]
     vim.rpcrequest(chan, 'nvim_exec_lua', code, {})
-    vim.fn.chanclose(chan)
     retry(nil, nil, function()
       eq(1, n.exec_lua('return #vim.lsp.get_clients({ bufnr = 0 })'))
     end)
+    -- As a path this is "a:22/x", which would continue the name of the host.
+    local evil = '_G.answers["textDocument/definition"].uri = ...'
+    vim.rpcrequest(chan, 'nvim_exec_lua', 'uri = _G.answers["textDocument/definition"].uri', {})
+    vim.rpcrequest(chan, 'nvim_exec_lua', evil, { 'file:///a:22/x' })
+    local request = [[
+      local params = vim.lsp.util.make_position_params(0, 'utf-16')
+      return vim.lsp.buf_request_sync(0, 'textDocument/definition', params, 10000)
+    ]]
+    local _, answer = next(n.exec_lua(request))
+    eq(0, #answer.result)
+    vim.rpcrequest(chan, 'nvim_exec_lua', '_G.answers["textDocument/definition"].uri = uri', {})
+    vim.fn.chanclose(chan)
     n.exec_lua('vim.lsp.buf.definition()')
     retry(nil, nil, function()
       eq('ssh://box/~/proj/a.lua', n.api.nvim_buf_get_name(0))

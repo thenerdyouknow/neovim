@@ -70,7 +70,7 @@ describe('remotesync diagnostics', function()
       if not vim.uv.fs_stat(file) then
         return 0
       end
-      local _, count = table.concat(vim.fn.readfile(file), '\n'):gsub('no diagnostics:', '')
+      local _, count = table.concat(vim.fn.readfile(file), '\n'):gsub('no diagnostics or', '')
       return count
     end)
   end

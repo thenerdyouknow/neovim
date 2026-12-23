@@ -97,7 +97,8 @@ local function uri(value, to_name)
     local path = vim.uri.to_fname(value)
     -- As for a name which open() gets.
     if not path:find('[%z\1-\31\127`]') then
-      return to_name(path)
+      local ok, name = pcall(to_name, path)
+      return ok and name or nil
     end
   end
 end
@@ -160,9 +161,9 @@ local signature_help = object({
   })),
 }, { activeSignature = uint, activeParameter = uint })
 
---- All or nothing: each token is five numbers.
+--- All or nothing: five numbers for each token.
 local function tokens(value)
-  if type(value) == 'table' and vim.iter(value):all(uint) then
+  if type(value) == 'table' and #value % 5 == 0 and vim.iter(value):all(uint) then
     return value
   end
 end
@@ -288,14 +289,16 @@ local function proxy(buf, chan, server, waiting)
       then
         return false
       end
+      -- Not inside the loop which reads the answers: a handler can fail, or wait for another one.
+      local reply = vim.schedule_wrap(callback)
       waiting[id] = function(err, result, cancelled)
         done()
         if cancelled then
           return
         elseif err == nil or err == vim.NIL then
-          callback(nil, methods[method](result, to_name))
+          reply(nil, methods[method](result, to_name))
         else
-          callback(response_error(err))
+          reply(response_error(err))
         end
       end
       vim.defer_fn(function()
@@ -336,7 +339,13 @@ local function start_client(buf, session, server)
   end
   local waiting = {}
   local cmd = proxy(buf, session.chan, server, waiting)
-  vim.lsp.start({ name = 'remote:' .. server.name:gsub('[%z\1-\31\127]', ' '), cmd = cmd }, {
+  -- |:lsp| restart takes clients with the same name and folders for one. Each is for one buffer.
+  local folder = ('%s#%d'):format(api.nvim_buf_get_name(buf), server.id)
+  vim.lsp.start({
+    name = 'remote:' .. server.name:gsub('[%z\1-\31\127]', ' '),
+    cmd = cmd,
+    workspace_folders = { { uri = folder, name = folder } },
+  }, {
     bufnr = buf,
     reuse_client = function()
       return false

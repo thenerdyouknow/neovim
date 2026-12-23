@@ -172,6 +172,8 @@ describe('remotesync LSP', function()
     local range = { start = { line = 0, character = 0 }, ['end'] = { line = 0, character = 1 } }
     give('textDocument/definition', { result = { uri = 'term://touch', range = range } })
     eq({ result = {} }, request('textDocument/definition'))
+    give('textDocument/semanticTokens/full', { result = { data = { 0, 0 } } })
+    eq({}, request('textDocument/semanticTokens/full'))
     give('textDocument/hover', { result = { contents = 5 } })
     eq({}, request('textDocument/hover'))
     give('textDocument/hover', { result = 'text' })
@@ -235,6 +237,36 @@ describe('remotesync LSP', function()
       vim.api.nvim_buf_set_lines(vim.fn.bufnr(p), 0, -1, true, { 'changed there' })
     end, path)
     eq('the remote buffer has other text', request('textDocument/hover').err)
+  end)
+
+  it('answers for the right buffer after :lsp restart', function()
+    open(other)
+    expect_clients({ 'remote:fake' })
+    command('lsp restart')
+    for name, line in pairs({ [path] = 'one two', [other] = 'three' }) do
+      command('buffer ' .. n.fn.bufnr(vim.fs.basename(name)))
+      retry(nil, nil, function()
+        eq({ result = { contents = line } }, request('textDocument/hover'))
+      end)
+    end
+  end)
+
+  it('passes on the other answers when a handler fails', function()
+    exec_lua(function()
+      _G.count = 0
+      local client = vim.lsp.get_clients({ bufnr = 0 })[1]
+      local params = vim.lsp.util.make_position_params(0, client.offset_encoding)
+      for _ = 1, 50 do
+        client:request('textDocument/hover', params, function(_, result)
+          _G.count = _G.count + (result and 1 or 0)
+          error('of the handler')
+        end, 0)
+      end
+      vim.uv.sleep(200) -- So that many answers are read at once.
+    end)
+    retry(nil, 5000, function()
+      eq(50, exec_lua('return _G.count'))
+    end)
   end)
 
   it('does not block while the remote is frozen', function()

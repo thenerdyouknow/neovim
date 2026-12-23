@@ -664,20 +664,16 @@ end
 ---
 --- @param buf integer
 --- @param home string The home directory on the remote.
---- @return fun(path: string): string # Gets an absolute path on the remote.
+--- @return fun(path: string): string # Raises an error if the path is not absolute.
 function M._namer(buf, home)
-  local name = links[buf].name
-  local addr, own_path = parse_name(name)
-  if own_path:sub(1, 1) == '~' then
-    -- A file has one buffer only if its name is always written with the "~".
-    return function(path)
-      local in_home = vim.startswith(path, home .. '/')
-      return in_home and addr .. '/~' .. path:sub(#home + 1) or addr .. path
-    end
-  end
-  local prefix = name:sub(1, -#own_path - 1)
+  local addr, own_path = parse_name(links[buf].name)
+  local has_tilde = own_path:sub(1, 1) == '~'
   return function(path)
-    return prefix .. path
+    -- A file has one buffer only if its name is always written with the "~".
+    if has_tilde and vim.startswith(path, home .. '/') then
+      return addr .. '/~' .. path:sub(#home + 1)
+    end
+    return name_of(addr, path)
   end
 end
 
