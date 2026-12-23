@@ -303,6 +303,15 @@ describe('remotesync over ssh', function()
     vim.fn.chanclose(chan)
   end)
 
+  it('waits for the config there, which can handle requests while it loads', function()
+    n.mkdir_p(remote_file('.config/nvim'))
+    t.write_file(remote_file('.config/nvim/init.lua'), 'vim.wait(500)\n')
+    n.command('edit ssh://box/~/proj/a.lua')
+    local chan = server_chan()
+    eq('lua', vim.rpcrequest(chan, 'nvim_eval', 'getbufvar("a.lua", "&filetype")'))
+    vim.fn.chanclose(chan)
+  end)
+
   it('says that the Nvim there is too old', function()
     local wrapper = t.read_file(remote_file('bin/nvim'))
     local old = [[--cmd "lua package.preload['nvim.remotesync.ssh'] = error"]]
@@ -372,8 +381,7 @@ describe('remotesync over ssh', function()
     local first, second = serve(), serve()
     matches('NVIM_SOCK=', first:wait().stdout)
     matches('NVIM_SOCK=', second:wait().stdout)
-    local servers =
-      vim.system({ 'pgrep', '-f', '--', '--listen ' .. dir .. '.*_reap' }):wait().stdout
+    local servers = vim.system({ 'pgrep', '-f', '--', '_listen.*' .. dir }):wait().stdout
     matches('^%d+\n$', servers) -- One process.
   end)
 
