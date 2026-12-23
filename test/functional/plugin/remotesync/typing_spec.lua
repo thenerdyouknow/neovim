@@ -169,6 +169,8 @@ describe('remotesync typing', function()
   it('compares the text only once after a command which changes many lines', function()
     local path = open_lines({ 'one', 'two', 'three' })
     n.exec_lua(function()
+      -- It reads the lines too, whenever the remote's diagnostics arrive.
+      vim.diagnostic.set = function() end
       _G.count = 0
       local get_lines = vim.api.nvim_buf_get_lines
       vim.api.nvim_buf_get_lines = function(...)
