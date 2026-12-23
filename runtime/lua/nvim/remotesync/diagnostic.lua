@@ -26,6 +26,7 @@ local sessions = {} --- @type table<integer, nvim.remotesync.diagnostic.Session>
 
 --- @param session nvim.remotesync.diagnostic.Session
 local function close(session)
+  require('nvim.remotesync.lsp').detach(session.buf, session.chan)
   if not session.pipe:is_closing() then
     session.pipe:close()
   end
@@ -126,6 +127,13 @@ local function receive(session, id, msg)
       end
     end
     vim.diagnostic.set(ns, buf, diagnostics)
+  elseif
+    kind == 2
+    and second == 'remotesync_lsp'
+    and type(third) == 'table'
+    and api.nvim_buf_is_loaded(buf)
+  then
+    require('nvim.remotesync.lsp').receive(buf, session.chan, third)
   end
 end
 
@@ -242,6 +250,7 @@ function M._remote_watch(id, chan)
     end
   end)
   send()
+  require('nvim.remotesync.lsp')._remote_watch(id, chan)
 end
 
 return M

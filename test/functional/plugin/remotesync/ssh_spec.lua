@@ -178,6 +178,43 @@ describe('remotesync over ssh', function()
     end)
   end)
 
+  it('jumps to a definition with the name which a file in the home directory has', function()
+    n.command('edit ssh://box/~/proj/b.txt')
+    local chan = server_chan()
+    -- A server which finds each definition in a.lua.
+    local code = [[
+      local buf = vim.fn.bufnr('b.txt')
+      local uri = vim.uri_from_bufnr(buf):gsub('b.txt', 'a.lua')
+      local pos = { line = 0, character = 6 }
+      local answers = {
+        initialize = { capabilities = { definitionProvider = true } },
+        ['textDocument/definition'] = { uri = uri, range = { start = pos, ['end'] = pos } },
+      }
+      local function cmd()
+        return {
+          request = function(method, _, callback)
+            callback(nil, answers[method])
+            return true, 1
+          end,
+          notify = function() end,
+          is_closing = function() end,
+          terminate = function() end,
+        }
+      end
+      vim.lsp.start({ name = 'fake', cmd = cmd }, { bufnr = buf })
+    ]]
+    vim.rpcrequest(chan, 'nvim_exec_lua', code, {})
+    vim.fn.chanclose(chan)
+    retry(nil, nil, function()
+      eq(1, n.exec_lua('return #vim.lsp.get_clients({ bufnr = 0 })'))
+    end)
+    n.exec_lua('vim.lsp.buf.definition()')
+    retry(nil, nil, function()
+      eq('ssh://box/~/proj/a.lua', n.api.nvim_buf_get_name(0))
+      eq({ 'local a' }, lines())
+    end)
+  end)
+
   it('connects again on :write after the tunnel is killed, and only then', function()
     n.command('edit ssh://box/~/proj/b.txt')
     n.feed('ccfirst<Esc>')
