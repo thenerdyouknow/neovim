@@ -47,14 +47,13 @@ elseif host == 'stranger' and not table.concat(_G.arg, ' '):find('accept-new', 1
   os.exit(255)
 end
 
-local handles = {} --- @type uv.uv_handle_t[]
 vim.api.nvim_create_autocmd('VimLeavePre', {
   callback = function()
-    for _, handle in ipairs(handles) do
+    vim.uv.walk(function(handle)
       if not handle:is_closing() then
         handle:close()
       end
-    end
+    end)
   end,
 })
 
@@ -78,11 +77,9 @@ end
 if opts.L then
   local sock, remote_sock = opts.L:match('^([^:]+):([^:]+)$')
   local listener = assert(vim.uv.new_pipe())
-  table.insert(handles, listener)
   assert(listener:bind(sock))
   assert(listener:listen(16, function()
     local near, far = assert(vim.uv.new_pipe()), assert(vim.uv.new_pipe())
-    vim.list_extend(handles, { near, far })
     listener:accept(near)
     if host == 'noforward' then
       near:close()
@@ -102,7 +99,7 @@ end
 
 -- As sshd: the command runs in the login shell (here `sh`), with the environment of that machine.
 local exit_code --- @type integer?
-handles[#handles + 1] = assert(vim.uv.spawn('/bin/sh', {
+assert(vim.uv.spawn('/bin/sh', {
   args = { '-c', cmd },
   stdio = { 0, 1, 2 },
   env = {

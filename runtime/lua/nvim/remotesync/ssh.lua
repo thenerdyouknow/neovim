@@ -174,7 +174,8 @@ end
 
 local group = api.nvim_create_augroup('nvim.remotesync.ssh')
 
-nvim_on('VimLeavePre', group, function()
+-- Not |VimLeavePre|: another autocommand for that can still save a file.
+nvim_on('VimLeave', group, function()
   for _, tunnel in pairs(tunnels) do
     tunnel.proc:kill('sigterm')
   end

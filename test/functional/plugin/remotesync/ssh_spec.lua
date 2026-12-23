@@ -297,6 +297,15 @@ describe('remotesync over ssh', function()
     matches('no remotesync module', t.pcall_err(n.command, 'edit ssh://box/~/x'))
   end)
 
+  it('saves when an autocommand writes the file while leaving', function()
+    n.command('edit ssh://box/~/proj/b.txt')
+    n.command('autocmd VimLeavePre * ++nested write')
+    n.feed('ccleaving<Esc>')
+    n.expect_exit(n.command, 'qall!')
+    eq('leaving\n', t.read_file(remote_file('proj/b.txt')))
+    n.clear()
+  end)
+
   it('refuses an address which could be an option or shell code', function()
     for _, host in ipairs({ '-oProxyCommand=x', 'a;b', '$(x)', 'me@-x', 'a:b', 'a%20b', '[-x]' }) do
       local name = n.fn.fnameescape('ssh://' .. host .. '/x')
