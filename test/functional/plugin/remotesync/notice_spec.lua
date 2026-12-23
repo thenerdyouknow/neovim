@@ -27,7 +27,7 @@ describe('remotesync, coming back to a buffer,', function()
   end)
 
   local changed = 'remotesync: changed on the remote, :w! overwrites, :e! reads it again'
-  local removed = 'remotesync: removed on the remote, :w! writes it again'
+  local missing = 'remotesync: does not exist on the remote, :w! writes it'
   local failed = 'remotesync: cannot check the remote file, :write connects again'
 
   --- Creates a remote file with the line "one" and opens it in the local Nvim.
@@ -80,7 +80,9 @@ describe('remotesync, coming back to a buffer,', function()
       eq({ 'new', 'more' }, n.buf_lines(0))
       eq(false, is_modified())
       eq('', messages())
-      eq(1, #socket_chans())
+      retry(nil, nil, function()
+        eq(1, #socket_chans()) -- It was read over a new connection.
+      end)
       feed('A!<Esc>')
       command('write')
       eq('new!\nmore\n', read(path))
@@ -104,7 +106,7 @@ describe('remotesync, coming back to a buffer,', function()
       eq({ 'new' }, n.buf_lines(0))
     end)
 
-    it('keeps cursor, view and marks', function()
+    it('keeps cursor and view of all windows, and marks', function()
       local lines = {}
       for i = 1, 100 do
         lines[i] = 'line ' .. i
@@ -112,7 +114,8 @@ describe('remotesync, coming back to a buffer,', function()
       local path = new_file(table.concat(lines, '\n') .. '\n')
       open(path)
       command('set nowrap | split | 30 | normal! zt3l')
-      command('wincmd w | 60 | normal! zz2l')
+      command('tab split | 80 | normal! zb2l')
+      command('tabprevious | wincmd w | 60 | normal! zz2l')
       command('normal! ma')
       local function views()
         return n.exec_lua(function()
@@ -125,15 +128,32 @@ describe('remotesync, coming back to a buffer,', function()
       end
       local before = views()
       lines[1] = 'new'
-      table.insert(lines, 2, 'added')
-      t.write_file(path, table.concat(lines, '\n') .. '\n', true)
+      t.write_file(path, table.concat(lines, '\n') .. '\nmore\n', true)
       focus()
-      eq(lines, n.buf_lines(0))
-      for _, view in ipairs(before) do -- A line was added above, and both stay on their text.
-        view[1], view[2][1] = view[1] + 1, view[2][1] + 1
-      end
+      eq('new', n.fn.getline(1))
       eq(before, views())
-      eq('line 60', n.fn.getline("'a"))
+      eq({ 60, 2 }, api.nvim_buf_get_mark(0, 'a'))
+    end)
+
+    it('shows no messages of autocommands, which could wait for a key', function()
+      Screen.new(20, 5)
+      local path = open_one()
+      command('autocmd BufWinEnter * echomsg "entered the window of a remote file"')
+      t.write_file(path, 'new\n', true)
+      focus()
+      eq({ 'new' }, n.buf_lines(0))
+      eq({ mode = 'n', blocking = false }, api.nvim_get_mode())
+      eq('', messages())
+    end)
+
+    it('works if an autocommand opens a window while it reads', function()
+      local path = open_one()
+      command('autocmd BufWinEnter * ++once split')
+      t.write_file(path, 'new\n', true)
+      focus()
+      eq(2, #api.nvim_list_wins())
+      eq({ 'new' }, n.buf_lines(0))
+      eq('', messages())
     end)
 
     it('moves a cursor which is beyond the end of the shorter file', function()
@@ -149,17 +169,13 @@ describe('remotesync, coming back to a buffer,', function()
       eq({ 1, 0 }, api.nvim_win_get_cursor(0))
     end)
 
-    it('lets undo go back to the old text, which then counts as unsaved', function()
+    it('reads like :edit, so that undo cannot go back', function()
       local path = open_one()
       t.write_file(path, 'new\n', true)
       focus()
       feed('u')
-      eq({ 'one' }, n.buf_lines(0))
-      eq(true, is_modified())
-      flush()
-      eq({ 'one' }, remote_lines(path))
-      command('write')
-      eq('one\n', read(path))
+      eq({ 'new' }, n.buf_lines(0))
+      eq(false, is_modified())
     end)
 
     it("works if 'modifiable' is off", function()
@@ -206,13 +222,16 @@ describe('remotesync, coming back to a buffer,', function()
       eq(changed, messages())
     end)
 
-    it('shows unsaved text of the remote for a file which does not exist yet', function()
+    it('warns that there is no file, also if the remote has unsaved text for it', function()
       local path = t.tmpname(false)
       open(path)
       on_remote_buf(path, 'call setline(1, "remote")')
       focus()
+      eq({ '' }, n.buf_lines(0))
+      eq(missing, messages())
+      command('edit')
       eq({ 'remote' }, n.buf_lines(0))
-      eq('', messages())
+      eq(true, is_modified())
     end)
 
     for _, cmd in ipairs({ 'bunload!', 'bwipeout!' }) do
@@ -229,29 +248,13 @@ describe('remotesync, coming back to a buffer,', function()
       end)
     end
 
-    it('reads the file in insert mode, and typing goes on', function()
-      local path = open_one()
-      feed('A mine<Cmd>write<CR>')
-      api.nvim_eval('1') -- Wait for the save.
-      t.write_file(path, 'new\n', true)
-      api.nvim_exec_autocmds('FocusGained', {})
-      retry(nil, nil, function()
-        eq({ 'new' }, n.buf_lines(0))
-      end)
-      eq('i', api.nvim_get_mode().mode)
-      feed('!<Esc>')
-      eq({ 'new!' }, n.buf_lines(0))
-      feed('u') -- Undoes what was typed after it only.
-      eq({ 'new' }, n.buf_lines(0))
-      feed('u') -- And then what was read, not what was typed before.
-      eq({ 'one mine' }, n.buf_lines(0))
-    end)
-
     for what, keys in pairs({
+      ['the user is typing'] = 'A',
+      ['text is selected'] = 'v',
       ['the command line is open'] = ':%s/one/x',
       [':substitute asks to confirm'] = ':%s/one/x/c<CR>',
     }) do
-      it('changes nothing while ' .. what, function()
+      it('checks nothing while ' .. what, function()
         local path = open_one()
         feed(keys)
         t.write_file(path, 'new\n', true)
@@ -263,6 +266,83 @@ describe('remotesync, coming back to a buffer,', function()
         eq({ 'new' }, n.buf_lines(0))
       end)
     end
+
+    it('reads the file only once for each time the user comes back', function()
+      open_one()
+      on_remote(function()
+        local module = require('nvim.remotesync')
+        local open_file = module._remote_open
+        _G.reads = 0
+        module._remote_open = function(...)
+          _G.reads = _G.reads + 1
+          return open_file(...)
+        end
+        -- As for a file which changes all the time.
+        module._remote_check = function()
+          return 'changed'
+        end
+      end)
+      for count = 1, 2 do
+        focus()
+        api.nvim_eval('1')
+        eq(
+          count,
+          on_remote(function()
+            return _G.reads
+          end)
+        )
+      end
+    end)
+
+    it('shows the error of an autocommand, and goes on checking', function()
+      local path = open_one()
+      command('autocmd BufWinEnter * ++once throw "boom"')
+      t.write_file(path, 'new\n', true)
+      focus()
+      eq({ 'new' }, n.buf_lines(0))
+      matches('boom', messages())
+      t.write_file(path, 'newer\n', true)
+      focus()
+      eq({ 'newer' }, n.buf_lines(0))
+    end)
+
+    --- Runs `code` in the local Nvim after the remote answered the next check, as a callback can
+    --- which runs while the request waits.
+    local function after_answer(code)
+      n.exec_lua(function(c)
+        local request = vim.rpcrequest
+        vim.rpcrequest = function(...)
+          vim.rpcrequest = request
+          local answer = request(...)
+          vim.cmd(c)
+          return answer
+        end
+      end, code)
+    end
+
+    it('keeps text which was changed while the remote was asked', function()
+      local path = open_one()
+      t.write_file(path, 'new\n', true)
+      after_answer('call setline(1, "mine")')
+      focus()
+      eq({ 'mine' }, n.buf_lines(0))
+      eq(changed, messages())
+    end)
+
+    it('reads no other buffer which became current while the remote was asked', function()
+      local path, buf = open_one()
+      t.write_file(path, 'new\n', true)
+      command('edit ' .. n.fn.fnameescape(new_file('local\n')))
+      command('write')
+      local other = api.nvim_get_current_buf()
+      command('buffer ' .. buf)
+      eq({ 'new' }, n.buf_lines(0))
+      t.write_file(path, 'newer\n', true)
+      local tick = api.nvim_buf_get_changedtick(other)
+      after_answer('buffer ' .. other)
+      focus()
+      eq(tick, api.nvim_buf_get_changedtick(0)) -- :edit would have read it again.
+    end)
 
     it('only asks a short question if nothing changed', function()
       local path = open_one()
@@ -294,22 +374,16 @@ describe('remotesync, coming back to a buffer,', function()
   end)
 
   describe('with unsaved changes,', function()
-    it('keeps the text and warns once for each change', function()
+    it('keeps the text and warns once, until the buffer is current again', function()
       local path = open_one()
       make_conflict(path)
-      focus()
-      focus()
-      eq(changed, messages())
-      feed('A too<Esc>') -- Edits which the remote applies are not another change.
-      flush()
-      focus()
-      eq(changed, messages())
       command('messages clear')
       t.write_file(path, 'again\n', true)
       focus()
+      on_remote_buf(path, 'call setline(1, "remote")')
       focus()
-      eq(changed, messages())
-      eq({ 'one mine too' }, n.buf_lines(0))
+      eq('', messages())
+      eq({ 'one mine' }, n.buf_lines(0))
       eq(true, is_modified())
       eq('again\n', read(path))
     end)
@@ -336,26 +410,24 @@ describe('remotesync, coming back to a buffer,', function()
       eq('', messages())
     end)
 
+    it('warns again for a change after :write!', function()
+      local path = open_one()
+      make_conflict(path)
+      command('write!')
+      command('messages clear')
+      feed('A too<Esc>')
+      flush()
+      t.write_file(path, 'again\n', true)
+      focus()
+      eq(changed, messages())
+    end)
+
     it('lets :edit! read the file after the warning', function()
       local path = open_one()
       make_conflict(path)
       command('edit!')
       eq({ 'theirs' }, n.buf_lines(0))
       eq(false, is_modified())
-    end)
-
-    it('warns again if the remote buffer changes again', function()
-      local path = open_one()
-      feed('A mine<Esc>')
-      flush()
-      for _, line in ipairs({ 'first', 'second' }) do
-        command('messages clear')
-        on_remote_buf(path, ('call setline(1, "%s")'):format(line))
-        focus()
-        focus()
-        eq(changed, messages())
-      end
-      eq({ 'one mine' }, n.buf_lines(0))
     end)
 
     it('notices a change of an edit which was not sent yet', function()
@@ -392,22 +464,10 @@ describe('remotesync, coming back to a buffer,', function()
     focus()
     focus()
     eq({ 'one' }, n.buf_lines(0))
-    eq(removed, messages())
+    eq(missing, messages())
     command('write!')
     eq('one\n', read(path))
   end)
-
-  -- Nvim can set 'modified' when it notices that the file of a buffer is gone.
-  for _, cmd in ipairs({ 'set modified', 'bwipeout!' }) do
-    it(('keeps the text if the file was removed and the remote ran :%s'):format(cmd), function()
-      local path = open_one()
-      assert(os.remove(path))
-      on_remote_buf(path, cmd)
-      focus()
-      eq({ 'one' }, n.buf_lines(0))
-      eq(removed, messages())
-    end)
-  end
 
   for what, cmd in pairs({ ['saved it before'] = 'write!', ['read it after'] = '' }) do
     it('keeps the text of a removed file if another local Nvim ' .. what, function()
@@ -428,7 +488,7 @@ describe('remotesync, coming back to a buffer,', function()
       end
       focus()
       eq({ 'one' }, n.buf_lines(0))
-      eq(removed, messages())
+      eq(missing, messages())
       other:close()
     end)
   end
@@ -527,7 +587,7 @@ describe('remotesync, coming back to a buffer,', function()
     expect_given_up(path)
   end)
 
-  it('gives up the connection if reading the file fails', function()
+  it('keeps the text, counted as modified, if reading the file fails', function()
     local path = open_one()
     on_remote(function()
       require('nvim.remotesync')._remote_open = function()
@@ -537,9 +597,13 @@ describe('remotesync, coming back to a buffer,', function()
     t.write_file(path, 'new\n', true)
     focus()
     eq({ 'one' }, n.buf_lines(0))
-    eq(failed, messages())
+    matches('^cannot open .*: malformed answer from the remote$', messages())
+    eq(true, is_modified())
     retry(nil, nil, function()
       eq({}, socket_chans())
     end)
+    matches('something else changed it', t.pcall_err(command, 'write'))
+    command('write!')
+    eq('one\n', read(path))
   end)
 end)
