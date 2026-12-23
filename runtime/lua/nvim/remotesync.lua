@@ -6,6 +6,7 @@
 --- but the buffers of its files and listings.
 
 local api = vim.api
+local diagnostic = require('nvim.remotesync.diagnostic')
 local util = require('vim._core.util')
 
 local M = {}
@@ -309,6 +310,7 @@ local function save(buf, name, force)
   link.sent = api.nvim_buf_get_lines(buf, 0, -1, true)
   vim.bo[buf].modified = false
   link.warned = nil
+  diagnostic.attach(buf, addr, link.chan, link.id)
   return saved.size
 end
 
@@ -445,6 +447,7 @@ local function read(buf, name)
   set_text(buf, vim.split(file.text, '\n'))
   local sent = api.nvim_buf_get_lines(buf, 0, -1, true)
   attach({ buf = buf, name = name, chan = file.chan, id = file.id, sent = sent })
+  diagnostic.attach(buf, (parse_name(name)), file.chan, file.id)
   vim.bo[buf].modified = file.modified
   detect_filetype(buf)
 end
@@ -587,6 +590,9 @@ end
 --- |:edit|, or, if the buffer is modified, 'autoread' is off or the file does not exist, you are
 --- warned. If the remote does not answer in time, or its answer cannot be used, the connection is
 --- closed, and |:write| connects again.
+---
+--- The diagnostics of the remote for the file, |vim.diagnostic|, are shown in the buffer while it
+--- is connected.
 ---
 --- |:edit| reads the file again. With "!" it also drops your changes on the remote, unless
 --- something else changed the text there. Then both stay.
@@ -804,6 +810,13 @@ function M._remote_open(path, chan, old_id)
     text = get_text(buf),
     modified = vim.bo[buf].modified,
   }
+end
+
+--- @param id string
+--- @return integer? buf The buffer of an entry, unless it was closed or renamed.
+function M._remote_buf(id)
+  local target = targets[id]
+  return target and is_open(target.buf, target.name) and target.buf or nil
 end
 
 --- Applies one edit from a local Nvim. Later edits build on it, so if it cannot be applied, or
