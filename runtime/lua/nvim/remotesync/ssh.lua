@@ -29,7 +29,8 @@ if ! nvim=$(command -v nvim); then
   exit 1
 fi
 # A build which is not installed does not find its runtime files by itself.
-src=${nvim%/build/bin/nvim}
+src=$(readlink -f "$nvim")
+src=${src%/build/bin/nvim}
 if [ -z "$VIMRUNTIME" ] && [ -d "$src/runtime" ]; then
   export VIMRUNTIME="$src/runtime"
 fi
